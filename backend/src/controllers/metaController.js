@@ -128,7 +128,10 @@ async getStatus(req, res) {
           status: effectiveStatus,
           effectiveStatus,
           platform: c.platform || 'Facebook & Instagram',
-          created_time: c.created_time || c.startTime || new Date().toISOString(),
+          startTime: c.startTime || c.start_time || c.created_time || null,
+          stopTime: c.stopTime || c.stop_time || null,
+          createdTime: c.createdTime || c.created_time || c.startTime || null,
+          created_time: c.created_time || c.createdTime || c.startTime || new Date().toISOString(),
         };
       };
 
@@ -507,31 +510,45 @@ async getStatus(req, res) {
    */
   async getLiveSync(req, res) {
     try {
-      const { adAccountId, datePreset = 'maximum', forceRefresh = 'true' } = req.query;
+      const { adAccountId, datePreset = 'maximum', forceRefresh = 'false' } = req.query;
       const isForce = forceRefresh === 'true' || forceRefresh === true;
       const targetAccountId = (adAccountId || config.meta.adAccountId || 'act_1593227015623724').trim();
+      const dedupeKey = `${targetAccountId}::${datePreset}`;
 
-      const [campaignsRes, adSetsRes, adsRes, billingRes, insightsRes, syncStatusRes] = await Promise.allSettled([
-        metaService.getCampaigns(targetAccountId, { forceRefresh: isForce, datePreset }),
-        metaService.getAdSets(targetAccountId, { forceRefresh: isForce, datePreset }),
-        metaService.getAds(targetAccountId, { forceRefresh: isForce, datePreset }),
-        metaService.getAdAccountBilling(targetAccountId),
-        metaService.getInsights({ adAccountId: targetAccountId, forceRefresh: isForce, datePreset }),
-        Promise.resolve(metaService.getSyncStatus()),
-      ]);
+      MetaController._inFlightLiveSync = MetaController._inFlightLiveSync || new Map();
 
-      res.json({
-        success: true,
-        data: {
-          campaigns: campaignsRes.status === 'fulfilled' ? campaignsRes.value : [],
-          adSets: adSetsRes.status === 'fulfilled' ? adSetsRes.value : [],
-          ads: adsRes.status === 'fulfilled' ? adsRes.value : [],
-          billing: billingRes.status === 'fulfilled' ? billingRes.value : {},
-          insights: insightsRes.status === 'fulfilled' ? insightsRes.value : {},
-          syncStatus: syncStatusRes.status === 'fulfilled' ? syncStatusRes.value : {},
-          timestamp: new Date().toISOString(),
-        },
-      });
+      let payloadPromise = !isForce ? MetaController._inFlightLiveSync.get(dedupeKey) : null;
+      if (!payloadPromise) {
+        payloadPromise = (async () => {
+          const [campaignsRes, adSetsRes, adsRes, billingRes, insightsRes, syncStatusRes] = await Promise.allSettled([
+            metaService.getCampaigns(targetAccountId, { forceRefresh: isForce, datePreset }),
+            metaService.getAdSets(targetAccountId, { forceRefresh: isForce, datePreset }),
+            metaService.getAds(targetAccountId, { forceRefresh: isForce, datePreset }),
+            metaService.getAdAccountBilling(targetAccountId, { forceRefresh: isForce }),
+            metaService.getInsights({ adAccountId: targetAccountId, forceRefresh: isForce, datePreset }),
+            Promise.resolve(metaService.getSyncStatus()),
+          ]);
+
+          return {
+            campaigns: campaignsRes.status === 'fulfilled' ? campaignsRes.value : [],
+            adSets: adSetsRes.status === 'fulfilled' ? adSetsRes.value : [],
+            ads: adsRes.status === 'fulfilled' ? adsRes.value : [],
+            billing: billingRes.status === 'fulfilled' ? billingRes.value : {},
+            insights: insightsRes.status === 'fulfilled' ? insightsRes.value : {},
+            syncStatus: syncStatusRes.status === 'fulfilled' ? syncStatusRes.value : {},
+            timestamp: new Date().toISOString(),
+          };
+        })().finally(() => {
+          MetaController._inFlightLiveSync.delete(dedupeKey);
+        });
+
+        if (!isForce) {
+          MetaController._inFlightLiveSync.set(dedupeKey, payloadPromise);
+        }
+      }
+
+      const data = await payloadPromise;
+      res.json({ success: true, data });
     } catch (err) {
       console.error('❌ [LiveSync Error]:', err.message);
       res.status(500).json({ success: false, error: err.message });

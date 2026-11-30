@@ -312,7 +312,7 @@ class MetaService {
     /**
    * Retrieve Ad Account live prepaid balance and billing delivery status
    */
-  async getAdAccountBilling(adAccountId = this.adAccountId) {
+  async getAdAccountBilling(adAccountId = this.adAccountId, options = {}) {
     if (!this.isConfigured()) {
       return {
         configured: false,
@@ -341,9 +341,16 @@ class MetaService {
     const act = formattedId.startsWith('act_') ? formattedId : `act_${formattedId}`;
 
     try {
-      const res = await this._request('GET', `/${act}`, null, {
-        fields: 'id,account_id,name,account_status,currency,spend_cap,amount_spent,balance,funding_source_details,disable_reason',
-      });
+      const res = await this._request(
+        'GET',
+        `/${act}`,
+        null,
+        {
+          fields: 'id,account_id,name,account_status,currency,spend_cap,amount_spent,balance,funding_source_details,disable_reason',
+        },
+        2,
+        { forceRefresh: Boolean(options.forceRefresh) }
+      );
 
       let availableBalance = 0;
       let displayString = '';
@@ -506,13 +513,32 @@ async getAdAccounts() {
         params.effective_status = JSON.stringify(['ACTIVE', 'PAUSED', 'ARCHIVED', 'IN_PROCESS', 'WITH_ISSUES']);
       }
 
-      const res = await this._request('GET', `/${formattedAccountId}/campaigns`, null, params);
-      const campaigns = (res.data || []).map((c) => {
-        const insights = c.insights?.data?.[0] || {};
+      const [res, campaignInsightsRes] = await Promise.all([
+        this._request('GET', `/${formattedAccountId}/campaigns`, null, params, 2, {
+          forceRefresh: Boolean(options.forceRefresh),
+        }),
+        !options.status
+          ? this._request(
+              'GET',
+              `/${formattedAccountId}/insights`,
+              null,
+              {
+                level: 'campaign',
+                date_preset: datePreset,
+                fields:
+                  'campaign_id,campaign_name,spend,impressions,clicks,reach,frequency,cpc,cpm,ctr,unique_clicks,inline_link_clicks,actions,cost_per_action_type,date_start,date_stop',
+                limit: 100,
+              },
+              1,
+              { forceRefresh: Boolean(options.forceRefresh) }
+            ).catch(() => ({ data: [] }))
+          : Promise.resolve({ data: [] }),
+      ]);
+
+      const extractInsightMetrics = (insights = {}) => {
         const actions = insights.actions || [];
         const costPerAction = insights.cost_per_action_type || [];
 
-        // Extract lead count from actions array (including WhatsApp messaging leads)
         const leadAction = actions.find(
           (a) =>
             a.action_type === 'lead' ||
@@ -523,7 +549,6 @@ async getAdAccounts() {
         );
         const leadsCount = leadAction ? parseInt(leadAction.value, 10) : 0;
 
-        // Extract cost per lead / cost per conversation
         const cplAction = costPerAction.find(
           (a) =>
             a.action_type === 'lead' ||
@@ -537,11 +562,29 @@ async getAdAccounts() {
           ? parseFloat(insights.spend) / leadsCount
           : 0;
 
-        // WhatsApp conversation leads specific count
         const waConvAction = actions.find((a) => a.action_type === 'onsite_conversion.messaging_conversation_started_7d');
         const conversationsStarted = waConvAction ? parseInt(waConvAction.value, 10) : 0;
 
-        // Format budget in main currency (Meta reports budget in cents/sub-units)
+        return {
+          spend: insights.spend ? parseFloat(insights.spend) : 0,
+          impressions: insights.impressions ? parseInt(insights.impressions, 10) : 0,
+          clicks: insights.clicks ? parseInt(insights.clicks, 10) : 0,
+          reach: insights.reach ? parseInt(insights.reach, 10) : 0,
+          frequency: insights.frequency ? parseFloat(insights.frequency) : 0,
+          ctr: insights.ctr ? parseFloat(insights.ctr) : 0,
+          cpc: insights.cpc ? parseFloat(insights.cpc) : 0,
+          cpm: insights.cpm ? parseFloat(insights.cpm) : 0,
+          uniqueClicks: insights.unique_clicks ? parseInt(insights.unique_clicks, 10) : 0,
+          inlineLinkClicks: insights.inline_link_clicks ? parseInt(insights.inline_link_clicks, 10) : 0,
+          conversationsStarted,
+          leadsCount,
+          costPerLead,
+          actions,
+        };
+      };
+
+      const campaigns = (res.data || []).map((c) => {
+        const metrics = extractInsightMetrics(c.insights?.data?.[0] || {});
         const dailyBudget = c.daily_budget ? parseFloat(c.daily_budget) / 100 : null;
         const lifetimeBudget = c.lifetime_budget ? parseFloat(c.lifetime_budget) / 100 : null;
 
@@ -559,23 +602,34 @@ async getAdAccounts() {
           budgetRemaining: c.budget_remaining ? parseFloat(c.budget_remaining) / 100 : null,
           createdTime: c.created_time || null,
           updatedTime: c.updated_time || null,
-          // Performance metrics
-          spend: insights.spend ? parseFloat(insights.spend) : 0,
-          impressions: insights.impressions ? parseInt(insights.impressions, 10) : 0,
-          clicks: insights.clicks ? parseInt(insights.clicks, 10) : 0,
-          reach: insights.reach ? parseInt(insights.reach, 10) : 0,
-          frequency: insights.frequency ? parseFloat(insights.frequency) : 0,
-          ctr: insights.ctr ? parseFloat(insights.ctr) : 0,
-          cpc: insights.cpc ? parseFloat(insights.cpc) : 0,
-          cpm: insights.cpm ? parseFloat(insights.cpm) : 0,
-          uniqueClicks: insights.unique_clicks ? parseInt(insights.unique_clicks, 10) : 0,
-          inlineLinkClicks: insights.inline_link_clicks ? parseInt(insights.inline_link_clicks, 10) : 0,
-          conversationsStarted,
-          leadsCount,
-          costPerLead,
-          actions,
+          ...metrics,
         };
       });
+
+      // Include deleted/stopped campaigns that appear in campaign-level insights
+      const existingIds = new Set(campaigns.map((c) => String(c.id)));
+      for (const row of (campaignInsightsRes?.data || [])) {
+        const cid = row.campaign_id ? String(row.campaign_id) : null;
+        if (!cid || existingIds.has(cid)) continue;
+        existingIds.add(cid);
+        const metrics = extractInsightMetrics(row);
+        campaigns.push({
+          id: cid,
+          name: row.campaign_name || `Campaign ${cid}`,
+          objective: 'OUTCOME_LEADS',
+          status: 'DELETED',
+          effectiveStatus: 'DELETED',
+          startTime: row.date_start || null,
+          stopTime: row.date_stop || null,
+          dailyBudget: null,
+          lifetimeBudget: null,
+          budgetType: 'UNKNOWN',
+          budgetRemaining: null,
+          createdTime: row.date_start || null,
+          updatedTime: row.date_stop || null,
+          ...metrics,
+        });
+      }
 
       return campaigns;
     } catch (err) {
@@ -597,7 +651,9 @@ async getAdAccounts() {
     try {
       const endpoint = options.campaignId ? `/${options.campaignId}/adsets` : `/${formattedAccountId}/adsets`;
       const params = {
-        effective_status: options.status ? JSON.stringify([options.status]) : JSON.stringify(['ACTIVE', 'PAUSED', 'ARCHIVED', 'IN_PROCESS', 'WITH_ISSUES']),
+        effective_status: options.status
+          ? JSON.stringify([options.status])
+          : JSON.stringify(['ACTIVE', 'PAUSED', 'ARCHIVED', 'IN_PROCESS', 'WITH_ISSUES']),
         fields: [
           'id',
           'name',
@@ -616,7 +672,9 @@ async getAdAccounts() {
         limit: 100,
       };
 
-      const res = await this._request('GET', endpoint, null, params);
+      const res = await this._request('GET', endpoint, null, params, 2, {
+        forceRefresh: Boolean(options.forceRefresh),
+      });
       return (res.data || []).map((as) => {
         const insights = as.insights?.data?.[0] || {};
         const actions = insights.actions || [];
@@ -677,7 +735,9 @@ async getAdAccounts() {
       }
 
       const params = {
-        effective_status: options.status ? JSON.stringify([options.status]) : JSON.stringify(['ACTIVE', 'PAUSED', 'ARCHIVED', 'IN_PROCESS', 'WITH_ISSUES']),
+        effective_status: options.status
+          ? JSON.stringify([options.status])
+          : JSON.stringify(['ACTIVE', 'PAUSED', 'ARCHIVED', 'IN_PROCESS', 'WITH_ISSUES']),
         fields: [
           'id',
           'name',
@@ -693,7 +753,9 @@ async getAdAccounts() {
         limit: 100,
       };
 
-      const res = await this._request('GET', endpoint, null, params);
+      const res = await this._request('GET', endpoint, null, params, 2, {
+        forceRefresh: Boolean(options.forceRefresh),
+      });
       return (res.data || []).map((ad) => {
         const insights = ad.insights?.data?.[0] || {};
         const creative = ad.creative || {};
@@ -748,6 +810,7 @@ async getAdAccounts() {
     datePreset = 'last_30d',
     timeRange = null,
     timeIncrement = null,
+    forceRefresh = false,
   }) {
     if (!this.isConfigured()) {
       return {
@@ -794,7 +857,9 @@ async getAdAccounts() {
     }
 
     try {
-      const res = await this._request('GET', `/${targetId}/insights`, null, params);
+      const res = await this._request('GET', `/${targetId}/insights`, null, params, 2, {
+        forceRefresh: Boolean(forceRefresh),
+      });
       const dataList = res.data || [];
 
       // Parse individual rows
