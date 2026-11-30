@@ -1356,6 +1356,44 @@ class BackendService {
     }
   }
 
+  /// Permanently delete a single notification from database (Admin only)
+  Future<bool> deleteNotification(String id) async {
+    try {
+      final effectiveRole = AuthService.instance.currentUser?.isAdmin == true ? 'admin' : 'sales_agent';
+      final res = await http
+          .delete(
+            Uri.parse('$_baseUrl/notifications/$id'),
+            headers: {
+              'x-user-role': effectiveRole,
+            },
+          )
+          .timeout(const Duration(seconds: 6));
+      return res.statusCode == 200;
+    } catch (e) {
+      debugPrint('[BackendService] deleteNotification error: $e');
+      return false;
+    }
+  }
+
+  /// Permanently clear ALL notifications from database for Admin & Agents (Admin only)
+  Future<bool> clearAllNotifications() async {
+    try {
+      final effectiveRole = AuthService.instance.currentUser?.isAdmin == true ? 'admin' : 'sales_agent';
+      final res = await http
+          .delete(
+            Uri.parse('$_baseUrl/notifications/clear-all'),
+            headers: {
+              'x-user-role': effectiveRole,
+            },
+          )
+          .timeout(const Duration(seconds: 8));
+      return res.statusCode == 200;
+    } catch (e) {
+      debugPrint('[BackendService] clearAllNotifications error: $e');
+      return false;
+    }
+  }
+
   /// Trigger a test notification to verify setup for Admin & Sales Agents
   Future<Map<String, dynamic>> sendTestNotification({
     String? customTitle,

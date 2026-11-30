@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/lead.dart';
@@ -30,22 +31,29 @@ class _NotificationsScreenState extends State<NotificationsScreen>
   bool _isLoading = true;
   List<Map<String, dynamic>> _allNotifications = [];
   int _unreadCount = 0;
+  Timer? _syncTimer;
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: _isAdminUser ? 3 : 2, vsync: this);
     _loadNotifications();
+    _syncTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      _loadNotifications(silent: true);
+    });
   }
 
   @override
   void dispose() {
+    _syncTimer?.cancel();
     _tabController.dispose();
     super.dispose();
   }
 
-  Future<void> _loadNotifications() async {
-    setState(() => _isLoading = true);
+  Future<void> _loadNotifications({bool silent = false}) async {
+    if (!silent) {
+      setState(() => _isLoading = true);
+    }
     try {
       final res = await _backend.getNotifications(
         role: _isAdminUser ? 'admin' : 'sales_agent',
@@ -129,16 +137,27 @@ class _NotificationsScreenState extends State<NotificationsScreen>
   Future<void> _deleteNotification(String id) async {
     // Only administrators are allowed to delete
     if (!_isAdminUser) return;
-    setState(() {
-      _allNotifications.removeWhere((n) => n['id'] == id);
-      _unreadCount = _allNotifications.where((n) => n['read'] != true).length;
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Notification deleted'),
-        duration: Duration(seconds: 2),
-      ),
-    );
+    final ok = await _backend.deleteNotification(id);
+    if (!mounted) return;
+    if (ok) {
+      setState(() {
+        _allNotifications.removeWhere((n) => n['id'] == id);
+        _unreadCount = _allNotifications.where((n) => n['read'] != true).length;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Notification permanently deleted'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Failed to delete notification from database'),
+          backgroundColor: Color(0xFFDC2626),
+        ),
+      );
+    }
   }
 
   void _confirmClearAllNotifications() {
@@ -152,11 +171,11 @@ class _NotificationsScreenState extends State<NotificationsScreen>
           children: [
             Icon(Icons.delete_sweep_rounded, color: Color(0xFFDC2626)),
             SizedBox(width: 8),
-            Text('Clear Notifications', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17)),
+            Text('Clear All Notifications', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17)),
           ],
         ),
         content: const Text(
-          'Are you sure you want to clear all notifications? This action is available to administrators only.',
+          'Are you sure you want to permanently clear all notifications? This will delete them from the database for both Admin and Sales Agents.',
           style: TextStyle(fontSize: 13, color: AppTheme.textSecondary),
         ),
         actions: [
@@ -170,18 +189,32 @@ class _NotificationsScreenState extends State<NotificationsScreen>
               foregroundColor: Colors.white,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
             ),
-            onPressed: () {
+            onPressed: () async {
               Navigator.pop(ctx);
-              setState(() {
-                _allNotifications.clear();
-                _unreadCount = 0;
-              });
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('All notifications have been cleared by Admin'),
-                  backgroundColor: Color(0xFFDC2626),
-                ),
-              );
+              setState(() => _isLoading = true);
+              final ok = await _backend.clearAllNotifications();
+              if (!mounted) return;
+              if (ok) {
+                setState(() {
+                  _allNotifications.clear();
+                  _unreadCount = 0;
+                  _isLoading = false;
+                });
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('All notifications permanently deleted for Admin & Agents'),
+                    backgroundColor: Color(0xFFDC2626),
+                  ),
+                );
+              } else {
+                setState(() => _isLoading = false);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Failed to clear notifications from database'),
+                    backgroundColor: Color(0xFFDC2626),
+                  ),
+                );
+              }
             },
             child: const Text('Clear All'),
           ),
