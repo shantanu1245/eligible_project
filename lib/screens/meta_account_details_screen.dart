@@ -25,6 +25,7 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
   int _selectedTabIndex = 0;
 
   bool _isLoading = true;
+  bool _isPresetLoading = false;
   bool _isSyncing = false;
   String _selectedDatePreset = 'maximum';
 
@@ -46,6 +47,7 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
     {'key': 'today', 'label': 'Today'},
     {'key': 'yesterday', 'label': 'Yesterday'},
     {'key': 'last_7d', 'label': 'Last 7 Days'},
+    {'key': 'last_30d', 'label': 'Last 30 Days'},
   ];
 
   Timer? _liveSyncTimer;
@@ -62,9 +64,9 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
 
   void _startLivePolling() {
     _liveSyncTimer?.cancel();
-    _liveSyncTimer = Timer.periodic(const Duration(seconds: 12), (_) {
-      if (!mounted) return;
-      _loadAllAccountData(forceRefresh: true, silent: true);
+    _liveSyncTimer = Timer.periodic(const Duration(seconds: 45), (_) {
+      if (!mounted || _isLoading || _isPresetLoading) return;
+      _loadAllAccountData(forceRefresh: false, silent: true);
     });
   }
 
@@ -84,9 +86,19 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
     super.dispose();
   }
 
-  Future<void> _loadAllAccountData({bool forceRefresh = false, bool silent = false}) async {
+  Future<void> _loadAllAccountData({
+    bool forceRefresh = false,
+    bool silent = false,
+    bool isPresetSwitch = false,
+  }) async {
     if (!silent) {
-      setState(() => _isLoading = true);
+      setState(() {
+        if (isPresetSwitch && _campaigns.isNotEmpty) {
+          _isPresetLoading = true;
+        } else {
+          _isLoading = true;
+        }
+      });
     }
 
     try {
@@ -116,10 +128,26 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
 
         // 2. Fetch specific data for selected ad account in parallel
         final results = await Future.wait([
-          _backend.getMetaCampaigns(adAccountId: _selectedAdAccountId, forceRefresh: forceRefresh),
-          _backend.getMetaAdSets(adAccountId: _selectedAdAccountId, forceRefresh: forceRefresh),
-          _backend.getMetaAds(adAccountId: _selectedAdAccountId, forceRefresh: forceRefresh),
-          _backend.getMetaInsights(adAccountId: _selectedAdAccountId, datePreset: _selectedDatePreset, forceRefresh: forceRefresh),
+          _backend.getMetaCampaigns(
+            adAccountId: _selectedAdAccountId,
+            datePreset: _selectedDatePreset,
+            forceRefresh: forceRefresh,
+          ),
+          _backend.getMetaAdSets(
+            adAccountId: _selectedAdAccountId,
+            datePreset: _selectedDatePreset,
+            forceRefresh: forceRefresh,
+          ),
+          _backend.getMetaAds(
+            adAccountId: _selectedAdAccountId,
+            datePreset: _selectedDatePreset,
+            forceRefresh: forceRefresh,
+          ),
+          _backend.getMetaInsights(
+            adAccountId: _selectedAdAccountId,
+            datePreset: _selectedDatePreset,
+            forceRefresh: forceRefresh,
+          ),
           _backend.getMetaLeadForms(forceRefresh: forceRefresh),
           _backend.getMetaBilling(adAccountId: _selectedAdAccountId, forceRefresh: forceRefresh),
         ]);
@@ -144,7 +172,10 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
       debugPrint('[MetaAccountDetailsScreen] Error loading account data: $e');
     } finally {
       if (mounted && !silent) {
-        setState(() => _isLoading = false);
+        setState(() {
+          _isLoading = false;
+          _isPresetLoading = false;
+        });
       }
     }
   }
@@ -206,14 +237,12 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
   }
 
   void _showAdAccountPicker() {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) {
+    final isWide = MediaQuery.of(context).size.width >= 600;
+    final pickerContent = StatefulBuilder(
+      builder: (context, setModalState) {
         String searchQuery = '';
         return StatefulBuilder(
-          builder: (context, setModalState) {
+          builder: (context, innerSetState) {
             final filtered = _adAccounts.where((a) {
               final name = (a['name'] ?? '').toString().toLowerCase();
               final id = (a['id'] ?? '').toString().toLowerCase();
@@ -221,23 +250,28 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
             }).toList();
 
             return Container(
-              height: MediaQuery.of(context).size.height * 0.75,
+              height: MediaQuery.of(context).size.height * (isWide ? 0.7 : 0.75),
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-              decoration: const BoxDecoration(
+              decoration: BoxDecoration(
                 color: Colors.white,
-                borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+                borderRadius: isWide
+                    ? BorderRadius.circular(20)
+                    : const BorderRadius.vertical(top: Radius.circular(20)),
               ),
               child: Column(
                 children: [
-                  Container(
-                    width: 40,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: AppTheme.border,
-                      borderRadius: BorderRadius.circular(2),
+                  if (!isWide) ...[
+                    Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: AppTheme.border,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 14),
+                    const SizedBox(height: 14),
+                  ] else
+                    const SizedBox(height: 6),
                   Row(
                     children: [
                       const Text(
@@ -249,6 +283,13 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
                         '${_adAccounts.length} Accessible',
                         style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary, fontWeight: FontWeight.bold),
                       ),
+                      if (isWide) ...[
+                        const SizedBox(width: 8),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 20),
+                          onPressed: () => Navigator.pop(context),
+                        ),
+                      ],
                     ],
                   ),
                   const SizedBox(height: 12),
@@ -269,7 +310,7 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
                       ),
                     ),
                     onChanged: (val) {
-                      setModalState(() => searchQuery = val);
+                      innerSetState(() => searchQuery = val);
                     },
                   ),
                   const SizedBox(height: 12),
@@ -323,7 +364,7 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
                                     : const Icon(Icons.chevron_right, color: AppTheme.border, size: 18),
                                 onTap: () {
                                   final newId = acc['id'];
-                                  Navigator.pop(ctx);
+                                  Navigator.pop(context);
                                   WidgetsBinding.instance.addPostFrameCallback((_) {
                                     if (mounted) {
                                       _changeAdAccount(newId);
@@ -340,6 +381,28 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
           },
         );
       },
+    );
+
+    if (isWide) {
+      showDialog(
+        context: context,
+        builder: (ctx) => Dialog(
+          backgroundColor: Colors.transparent,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 560),
+            child: pickerContent,
+          ),
+        ),
+      );
+      return;
+    }
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => pickerContent,
     );
   }
 
@@ -435,21 +498,60 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
             )
           : RefreshIndicator(
               onRefresh: () => _loadAllAccountData(forceRefresh: true),
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 30),
-                children: [
-                  _buildProfileHeaderCard(),
-                  const SizedBox(height: 12),
-                  _buildAccountSwitcherCard(),
-                  const SizedBox(height: 12),
-                  _buildConnectedAssetsCard(),
-                  const SizedBox(height: 12),
-                  _buildDateFilterRow(),
-                  const SizedBox(height: 16),
-                  _buildTabBar(),
-                  const SizedBox(height: 14),
-                  _buildTabContent(),
-                ],
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final width = constraints.maxWidth;
+                  final isDesktop = width >= 1024;
+                  final isTablet = width >= 640 && width < 1024;
+                  final hPad = isDesktop ? 32.0 : (isTablet ? 24.0 : 16.0);
+                  final useWideHeader = width >= 880;
+
+                  return ListView(
+                    padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 36),
+                    children: [
+                      Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 1320),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (useWideHeader)
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(flex: 6, child: _buildProfileHeaderCard()),
+                                    const SizedBox(width: 16),
+                                    Expanded(flex: 5, child: _buildAccountSwitcherCard()),
+                                  ],
+                                )
+                              else ...[
+                                _buildProfileHeaderCard(),
+                                const SizedBox(height: 12),
+                                _buildAccountSwitcherCard(),
+                              ],
+                              const SizedBox(height: 12),
+                              _buildConnectedAssetsCard(),
+                              const SizedBox(height: 14),
+                              _buildDateFilterRow(),
+                              if (_isPresetLoading)
+                                const Padding(
+                                  padding: EdgeInsets.only(top: 10),
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.all(Radius.circular(4)),
+                                    child: LinearProgressIndicator(minHeight: 3),
+                                  ),
+                                ),
+                              const SizedBox(height: 16),
+                              _buildTabBar(),
+                              const SizedBox(height: 14),
+                              _buildTabContent(),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
             ),
     ),
@@ -858,82 +960,100 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
   }
 
   Widget _buildDateFilterRow() {
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: _datePresets.map((preset) {
-          final isSelected = _selectedDatePreset == preset['key'];
-          return Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: FilterChip(
-              label: Text(preset['label']!),
-              selected: isSelected,
-              onSelected: (val) {
-                if (val && _selectedDatePreset != preset['key']) {
-                  setState(() => _selectedDatePreset = preset['key']!);
-                  _loadAllAccountData();
-                }
-              },
-              backgroundColor: Colors.white,
-              selectedColor: const Color(0xFFEFF6FF),
-              labelStyle: TextStyle(
-                color: isSelected ? AppTheme.primary : AppTheme.textPrimary,
-                fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
-                fontSize: 12,
-              ),
-              side: BorderSide(
-                color: isSelected ? AppTheme.primary : AppTheme.border,
-              ),
-            ),
+    final chips = _datePresets.map((preset) {
+      final isSelected = _selectedDatePreset == preset['key'];
+      return FilterChip(
+        label: Text(preset['label']!),
+        selected: isSelected,
+        onSelected: (val) {
+          if (val && _selectedDatePreset != preset['key']) {
+            setState(() => _selectedDatePreset = preset['key']!);
+            _loadAllAccountData(isPresetSwitch: true, forceRefresh: false);
+          }
+        },
+        backgroundColor: Colors.white,
+        selectedColor: const Color(0xFFEFF6FF),
+        labelStyle: TextStyle(
+          color: isSelected ? AppTheme.primary : AppTheme.textPrimary,
+          fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
+          fontSize: 12,
+        ),
+        side: BorderSide(
+          color: isSelected ? AppTheme.primary : AppTheme.border,
+        ),
+      );
+    }).toList();
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= 560) {
+          return Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: chips,
           );
-        }).toList(),
-      ),
+        }
+        return SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: chips
+                .map((c) => Padding(padding: const EdgeInsets.only(right: 8), child: c))
+                .toList(),
+          ),
+        );
+      },
     );
   }
 
   Widget _buildTabBar() {
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFFF1F5F9),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: TabBar(
-        controller: _tabController,
-        onTap: (index) {
-          if (_selectedTabIndex != index) {
-            setState(() {
-              _selectedTabIndex = index;
-            });
-          }
-        },
-        isScrollable: true,
-        tabAlignment: TabAlignment.start,
-        labelColor: AppTheme.primary,
-        unselectedLabelColor: AppTheme.textSecondary,
-        labelStyle: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
-        unselectedLabelStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
-        indicator: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(10),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.04),
-              blurRadius: 4,
-              offset: const Offset(0, 1),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isNarrow = constraints.maxWidth < 760;
+        return Container(
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF1F5F9),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: TabBar(
+            controller: _tabController,
+            onTap: (index) {
+              if (_selectedTabIndex != index) {
+                setState(() {
+                  _selectedTabIndex = index;
+                });
+              }
+            },
+            isScrollable: isNarrow,
+            tabAlignment: isNarrow ? TabAlignment.start : TabAlignment.fill,
+            labelColor: AppTheme.primary,
+            unselectedLabelColor: AppTheme.textSecondary,
+            labelStyle: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+            unselectedLabelStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+            indicator: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.04),
+                  blurRadius: 4,
+                  offset: const Offset(0, 1),
+                ),
+              ],
             ),
-          ],
-        ),
-        indicatorSize: TabBarIndicatorSize.tab,
-        dividerColor: Colors.transparent,
-        tabs: [
-          Tab(text: 'Insights (${_selectedDatePreset.replaceAll('_', ' ').toUpperCase()})'),
-          Tab(text: 'Campaigns (${_campaigns.length})'),
-          Tab(text: 'Ad Sets (${_adSets.length})'),
-          Tab(text: 'Ads (${_ads.length})'),
-          Tab(text: 'Lead Forms (${_leadForms.length})'),
-          const Tab(text: 'Account Status'),
-        ],
-      ),
+            indicatorSize: TabBarIndicatorSize.tab,
+            dividerColor: Colors.transparent,
+            tabs: [
+              Tab(text: 'Insights (${_selectedDatePreset.replaceAll('_', ' ').toUpperCase()})'),
+              Tab(text: 'Campaigns (${_campaigns.length})'),
+              Tab(text: 'Ad Sets (${_adSets.length})'),
+              Tab(text: 'Ads (${_ads.length})'),
+              Tab(text: 'Lead Forms (${_leadForms.length})'),
+              const Tab(text: 'Account Status'),
+            ],
+          ),
+        );
+      },
     );
   }
 
@@ -974,54 +1094,72 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
     final cpc = double.tryParse('${summary['cpc'] ?? 0}') ?? 0;
     final cpl = leads > 0 ? spend / leads : 0.0;
 
+    final cards = [
+      _DetailMetricCard(
+        title: 'Total Spend',
+        value: '₹${spend.toStringAsFixed(2)}',
+        subtitle: 'Period: ${_selectedDatePreset.replaceAll('_', ' ')}',
+        icon: Icons.payments_outlined,
+        color: const Color(0xFF2563EB),
+      ),
+      _DetailMetricCard(
+        title: 'Meta Leads',
+        value: '$leads',
+        subtitle: leads > 0 ? '₹${cpl.toStringAsFixed(1)} / lead' : 'No form leads yet',
+        icon: Icons.assignment_ind_outlined,
+        color: const Color(0xFF16A34A),
+      ),
+      _DetailMetricCard(
+        title: 'Impressions & Reach',
+        value: '$impressions',
+        subtitle: 'Reach: $reach',
+        icon: Icons.visibility_outlined,
+        color: const Color(0xFF7C3AED),
+      ),
+      _DetailMetricCard(
+        title: 'Clicks & CTR',
+        value: '$clicks',
+        subtitle: '${ctr.toStringAsFixed(2)}% CTR • ₹${cpc.toStringAsFixed(2)} CPC',
+        icon: Icons.touch_app_outlined,
+        color: const Color(0xFFD97706),
+      ),
+    ];
+
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: _DetailMetricCard(
-                title: 'Total Spend',
-                value: '₹${spend.toStringAsFixed(2)}',
-                subtitle: 'Period: ${_selectedDatePreset.replaceAll('_', ' ')}',
-                icon: Icons.payments_outlined,
-                color: const Color(0xFF2563EB),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _DetailMetricCard(
-                title: 'Meta Leads',
-                value: '$leads',
-                subtitle: leads > 0 ? '₹${cpl.toStringAsFixed(1)} / lead' : 'No form leads yet',
-                icon: Icons.assignment_ind_outlined,
-                color: const Color(0xFF16A34A),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              child: _DetailMetricCard(
-                title: 'Impressions & Reach',
-                value: '$impressions',
-                subtitle: 'Reach: $reach',
-                icon: Icons.visibility_outlined,
-                color: const Color(0xFF7C3AED),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _DetailMetricCard(
-                title: 'Clicks & CTR',
-                value: '$clicks',
-                subtitle: '${ctr.toStringAsFixed(2)}% CTR • ₹${cpc.toStringAsFixed(2)} CPC',
-                icon: Icons.touch_app_outlined,
-                color: const Color(0xFFD97706),
-              ),
-            ),
-          ],
+        LayoutBuilder(
+          builder: (context, constraints) {
+            if (constraints.maxWidth >= 640) {
+              return Row(
+                children: [
+                  for (int i = 0; i < cards.length; i++) ...[
+                    Expanded(child: cards[i]),
+                    if (i < cards.length - 1) const SizedBox(width: 12),
+                  ],
+                ],
+              );
+            }
+            return Column(
+              children: [
+                Row(
+                  children: [
+                    Expanded(child: cards[0]),
+                    const SizedBox(width: 10),
+                    Expanded(child: cards[1]),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(child: cards[2]),
+                    const SizedBox(width: 10),
+                    Expanded(child: cards[3]),
+                  ],
+                ),
+              ],
+            );
+          },
         ),
         const SizedBox(height: 14),
         Container(
@@ -1065,6 +1203,61 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
       default:
         return obj.replaceAll('_', ' ').toLowerCase().split(' ').map((w) => w.isNotEmpty ? '${w[0].toUpperCase()}${w.substring(1)}' : '').join(' ');
     }
+  }
+
+  Widget _buildResponsiveCardGrid(List<Widget> items) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth = constraints.maxWidth;
+        final int columns;
+        final double spacing;
+        if (maxWidth >= 1180) {
+          columns = 3;
+          spacing = 16;
+        } else if (maxWidth >= 700) {
+          columns = 2;
+          spacing = 14;
+        } else {
+          columns = 1;
+          spacing = 12;
+        }
+
+        if (columns == 1) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < items.length; i++) ...[
+                items[i],
+                if (i < items.length - 1) const SizedBox(height: 12),
+              ],
+            ],
+          );
+        }
+
+        final itemWidth = ((maxWidth - spacing * (columns - 1)) / columns) - 0.5;
+        return Wrap(
+          spacing: spacing,
+          runSpacing: spacing,
+          children: items
+              .map((item) => SizedBox(width: itemWidth, child: item))
+              .toList(),
+        );
+      },
+    );
+  }
+
+  String _formatDateLabel(dynamic raw) {
+    if (raw == null) return 'N/A';
+    final dt = DateTime.tryParse(raw.toString())?.toLocal();
+    if (dt == null) return raw.toString();
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    final day = dt.day.toString().padLeft(2, '0');
+    final mon = months[dt.month - 1];
+    final yr = dt.year;
+    final hr = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+    final min = dt.minute.toString().padLeft(2, '0');
+    final ampm = dt.hour >= 12 ? 'PM' : 'AM';
+    return '$day $mon $yr, $hr:$min $ampm';
   }
 
   Widget _buildCampaignsTab() {
@@ -1127,113 +1320,149 @@ class _MetaAccountDetailsScreenState extends State<MetaAccountDetailsScreen> wit
         if (_campaigns.isEmpty)
           _buildEmptyState('No Campaigns in this Ad Account', 'Switch ad accounts above or tap "Create Ad" to launch one.')
         else
-          ..._campaigns.map((camp) {
-            final status = (camp['effectiveStatus'] ?? camp['status'] ?? 'ACTIVE').toString().toUpperCase();
-            final isActive = status == 'ACTIVE';
-            final spend = double.tryParse('${camp['spend'] ?? 0}') ?? 0;
-            final leads = int.tryParse('${camp['leads'] ?? camp['leadsCount'] ?? 0}') ?? 0;
-            final rawBudget = camp['dailyBudget'];
-            final String dailyBudget;
-            if (rawBudget != null) {
-              final numVal = num.tryParse('$rawBudget');
-              dailyBudget = numVal != null ? '₹${numVal.toStringAsFixed(0)}/day' : '₹$rawBudget/day';
-            } else {
-              dailyBudget = 'Auto Budget';
-            }
-            final objectiveStr = _formatObjective(camp['objective']?.toString());
-            final cpl = leads > 0 ? '₹${(spend / leads).toStringAsFixed(1)}' : 'N/A';
+          _buildResponsiveCardGrid(
+            _campaigns.map((camp) {
+              final status = (camp['effectiveStatus'] ?? camp['effective_status'] ?? camp['status'] ?? 'ACTIVE')
+                  .toString()
+                  .toUpperCase();
+              final isActive = status == 'ACTIVE';
+              final isDeleted = status == 'DELETED';
+              final isArchived = status == 'ARCHIVED';
+              final statusLabel = isActive
+                  ? 'Active'
+                  : (isDeleted ? 'Deleted' : (isArchived ? 'Stopped' : 'Paused'));
+              final statusFg = isActive
+                  ? const Color(0xFF16A34A)
+                  : (isDeleted ? const Color(0xFFDC2626) : (isArchived ? const Color(0xFF475569) : const Color(0xFFEA580C)));
+              final statusBg = isActive
+                  ? const Color(0xFFF0FDF4)
+                  : (isDeleted ? const Color(0xFFFEF2F2) : (isArchived ? const Color(0xFFF1F5F9) : const Color(0xFFFFF7ED)));
+              final statusBorder = isActive
+                  ? const Color(0xFFBBF7D0)
+                  : (isDeleted ? const Color(0xFFFECACA) : (isArchived ? const Color(0xFFCBD5E1) : const Color(0xFFFED7AA)));
+              final startRaw = camp['startTime'] ?? camp['start_time'] ?? camp['createdTime'] ?? camp['created_time'];
+              final stopRaw = camp['stopTime'] ?? camp['stop_time'];
+              final spend = double.tryParse('${camp['spend'] ?? 0}') ?? 0;
+              final leads = int.tryParse('${camp['leads'] ?? camp['leadsCount'] ?? 0}') ?? 0;
+              final rawBudget = camp['dailyBudget'];
+              final String dailyBudget;
+              if (rawBudget != null) {
+                final numVal = num.tryParse('$rawBudget');
+                dailyBudget = numVal != null ? '₹${numVal.toStringAsFixed(0)}/day' : '₹$rawBudget/day';
+              } else {
+                dailyBudget = 'Auto Budget';
+              }
+              final objectiveStr = _formatObjective(camp['objective']?.toString());
+              final cpl = leads > 0 ? '₹${(spend / leads).toStringAsFixed(1)}' : 'N/A';
 
-            return Container(
-              margin: const EdgeInsets.only(bottom: 12),
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: AppTheme.border),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: isActive ? const Color(0xFFEFF6FF) : const Color(0xFFF1F5F9),
-                          borderRadius: BorderRadius.circular(10),
+              return Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: AppTheme.border),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: isActive ? const Color(0xFFEFF6FF) : const Color(0xFFF1F5F9),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Icon(Icons.campaign, color: isActive ? AppTheme.primary : AppTheme.textSecondary, size: 22),
                         ),
-                        child: Icon(Icons.campaign, color: isActive ? AppTheme.primary : AppTheme.textSecondary, size: 22),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              camp['name'] ?? 'Lead Generation Campaign',
-                              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
-                            ),
-                            const SizedBox(height: 2),
-                            const Text(
-                              'Channels: Facebook & Instagram Ads',
-                              style: TextStyle(fontSize: 11, color: AppTheme.textSecondary),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: isActive ? const Color(0xFFF0FDF4) : const Color(0xFFFEF2F2),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: isActive ? const Color(0xFFBBF7D0) : const Color(0xFFFECACA)),
-                        ),
-                        child: Text(
-                          isActive ? 'Active' : 'Paused',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
-                            color: isActive ? const Color(0xFF16A34A) : const Color(0xFFDC2626),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                camp['name'] ?? 'Lead Generation Campaign',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+                              ),
+                              const SizedBox(height: 2),
+                              const Text(
+                                'Channels: Facebook & Instagram Ads',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                stopRaw != null
+                                    ? 'Start: ${_formatDateLabel(startRaw)} • End: ${_formatDateLabel(stopRaw)}'
+                                    : 'Start: ${_formatDateLabel(startRaw)}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 10.5, color: AppTheme.textSecondary, fontWeight: FontWeight.w600),
+                              ),
+                            ],
                           ),
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF8FAFC),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.ads_click_outlined, size: 14, color: AppTheme.primary),
                         const SizedBox(width: 6),
-                        Text(
-                          'Campaign Goal: $objectiveStr',
-                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppTheme.textPrimary),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: statusBg,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: statusBorder),
+                          ),
+                          child: Text(
+                            statusLabel,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: statusFg,
+                            ),
+                          ),
                         ),
                       ],
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                  const Divider(color: AppTheme.border),
-                  const SizedBox(height: 8),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      _MetricPill(label: 'Daily Budget', value: dailyBudget),
-                      _MetricPill(label: 'Spent', value: '₹${spend.toStringAsFixed(0)}'),
-                      _MetricPill(label: 'Leads', value: '$leads'),
-                      _MetricPill(label: 'Cost / Lead', value: cpl),
-                    ],
-                  ),
-                ],
-              ),
-            );
-          }),
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF8FAFC),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.ads_click_outlined, size: 14, color: AppTheme.primary),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'Campaign Goal: $objectiveStr',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppTheme.textPrimary),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    const Divider(color: AppTheme.border),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(child: _MetricPill(label: 'Daily Budget', value: dailyBudget)),
+                        Expanded(child: _MetricPill(label: 'Spent', value: '₹${spend.toStringAsFixed(0)}')),
+                        Expanded(child: _MetricPill(label: 'Leads', value: '$leads')),
+                        Expanded(child: _MetricPill(label: 'Cost / Lead', value: cpl)),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            }).toList(),
+          ),
       ],
     );
   }

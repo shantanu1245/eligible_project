@@ -24,6 +24,8 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
   int _selectedTabIndex = 0;
 
   bool _isLoading = true;
+  bool _isPresetLoading = false;
+  bool _isFetching = false;
   bool _isSyncing = false;
   String _selectedDatePreset = 'maximum';
 
@@ -39,12 +41,14 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
   Map<String, dynamic> _billingInfo = {};
 
   String? _selectedCampaignFilterId;
+  String _selectedStatusFilter = 'ALL';
 
   final List<Map<String, String>> _datePresets = [
     {'key': 'maximum', 'label': 'All Time'},
     {'key': 'today', 'label': 'Today'},
     {'key': 'yesterday', 'label': 'Yesterday'},
     {'key': 'last_7d', 'label': 'Last 7 Days'},
+    {'key': 'last_30d', 'label': 'Last 30 Days'},
   ];
 
   Timer? _liveSyncTimer;
@@ -62,10 +66,10 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
 
   void _startLiveSyncTimer() {
     _liveSyncTimer?.cancel();
-    // Real-Time silent auto-sync every 10 seconds without manual refresh
-    _liveSyncTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      if (!mounted) return;
-      _loadAllData(silent: true);
+    // Gentle background sync every 45s without flooding DNS or backend
+    _liveSyncTimer = Timer.periodic(const Duration(seconds: 45), (_) {
+      if (!mounted || _isLoading || _isPresetLoading || _isFetching) return;
+      _loadAllData(silent: true, forceRefresh: false);
     });
   }
 
@@ -101,19 +105,34 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
     }
 
     // 2. Load data for active ad account
-    await _loadAllData();
+    await _loadAllData(forceRefresh: true);
   }
 
-  Future<void> _loadAllData({bool silent = false}) async {
+  Future<void> _loadAllData({
+    bool silent = false,
+    bool forceRefresh = false,
+    bool isPresetSwitch = false,
+  }) async {
+    if (_isFetching && silent) return;
+    _isFetching = true;
+    final requestedPreset = _selectedDatePreset;
+    final requestedAccountId = _selectedAdAccountId;
+
     if (!silent) {
-      setState(() => _isLoading = true);
+      setState(() {
+        if (isPresetSwitch && _campaigns.isNotEmpty) {
+          _isPresetLoading = true;
+        } else {
+          _isLoading = true;
+        }
+      });
     }
     try {
-      // 1. Try unified high-speed live sync endpoint
+      // 1. Try unified high-speed live sync endpoint (uses 3-min client cache when forceRefresh is false)
       final liveSync = await _backend.getMetaLiveSync(
-        adAccountId: _selectedAdAccountId,
-        datePreset: _selectedDatePreset,
-        forceRefresh: true,
+        adAccountId: requestedAccountId,
+        datePreset: requestedPreset,
+        forceRefresh: forceRefresh,
       );
 
       List<Map<String, dynamic>> metaCampaignsData = [];
@@ -137,31 +156,31 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
         // Fallback to individual parallel requests
         final futures = await Future.wait([
           _backend.getMetaCampaigns(
-            adAccountId: _selectedAdAccountId,
-            datePreset: _selectedDatePreset,
-            forceRefresh: true,
+            adAccountId: requestedAccountId,
+            datePreset: requestedPreset,
+            forceRefresh: forceRefresh,
           ),
           _backend.getMetaAdSets(
-            adAccountId: _selectedAdAccountId,
+            adAccountId: requestedAccountId,
             campaignId: _selectedCampaignFilterId,
-            datePreset: _selectedDatePreset,
-            forceRefresh: true,
+            datePreset: requestedPreset,
+            forceRefresh: forceRefresh,
           ),
           _backend.getMetaAds(
-            adAccountId: _selectedAdAccountId,
+            adAccountId: requestedAccountId,
             campaignId: _selectedCampaignFilterId,
-            datePreset: _selectedDatePreset,
-            forceRefresh: true,
+            datePreset: requestedPreset,
+            forceRefresh: forceRefresh,
           ),
           _backend.getMetaInsights(
-            adAccountId: _selectedAdAccountId,
-            datePreset: _selectedDatePreset,
-            forceRefresh: true,
+            adAccountId: requestedAccountId,
+            datePreset: requestedPreset,
+            forceRefresh: forceRefresh,
           ),
-          _backend.getMetaSyncStatus(forceRefresh: true),
+          _backend.getMetaSyncStatus(forceRefresh: forceRefresh),
           _backend.getCampaigns(),
-          _backend.getMetaBilling(adAccountId: _selectedAdAccountId, forceRefresh: true),
-          _backend.getMetaAccounts(forceRefresh: true),
+          _backend.getMetaBilling(adAccountId: requestedAccountId, forceRefresh: forceRefresh),
+          _backend.getMetaAccounts(forceRefresh: forceRefresh),
         ]);
 
         metaCampaignsData = futures[0] as List<Map<String, dynamic>>;
@@ -175,32 +194,48 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
       }
 
       if (mounted) {
-        // Merge backend campaigns, live Meta campaigns, and currently held campaigns
-        final Map<String, Map<String, dynamic>> combined = {};
-
+        // Discard stale response if user already switched preset or ad account
+        if (requestedPreset != _selectedDatePreset || requestedAccountId != _selectedAdAccountId) {
+          return;
+        }
+        // Build lookup for DB-only metadata (logs, local platform/headline notes)
+        final Map<String, Map<String, dynamic>> dbById = {};
         for (final c in dbCampaignsData) {
           final id = c['id']?.toString() ?? c['meta_campaign_id']?.toString();
-          if (id != null) combined[id] = Map<String, dynamic>.from(c);
-        }
-        for (final c in metaCampaignsData) {
-          final id = c['id']?.toString() ?? c['meta_campaign_id']?.toString();
-          if (id != null) {
-            final existing = combined[id] ?? {};
-            combined[id] = {...existing, ...c};
+          if (id != null && id.isNotEmpty) {
+            dbById[id] = Map<String, dynamic>.from(c);
           }
         }
-        // Preserve any campaign that was just published during this session
-        for (final c in _campaigns) {
-          final id = c['id']?.toString() ?? c['meta_campaign_id']?.toString();
-          if (id != null && !combined.containsKey(id)) {
-            combined[id] = c;
+
+        final Map<String, Map<String, dynamic>> combined = {};
+        if (metaCampaignsData.isNotEmpty) {
+          // Prefer live Meta campaigns so date-preset stats & deleted/paused/stopped campaigns stay 100% accurate
+          for (final c in metaCampaignsData) {
+            final id = c['id']?.toString() ?? c['meta_campaign_id']?.toString();
+            if (id != null && id.isNotEmpty) {
+              final dbMeta = dbById[id];
+              combined[id] = {
+                if (dbMeta != null && dbMeta['logs'] != null) 'logs': dbMeta['logs'],
+                if (dbMeta != null && dbMeta['platform'] != null) 'platform': dbMeta['platform'],
+                ...c,
+              };
+            }
           }
+        } else {
+          // Fallback to DB campaigns only when Meta API returned nothing
+          combined.addAll(dbById);
         }
 
         final mergedList = combined.values.toList();
         mergedList.sort((a, b) {
-          final tA = DateTime.tryParse(a['created_time']?.toString() ?? '')?.millisecondsSinceEpoch ?? 0;
-          final tB = DateTime.tryParse(b['created_time']?.toString() ?? '')?.millisecondsSinceEpoch ?? 0;
+          final tA = DateTime.tryParse(
+                (a['startTime'] ?? a['createdTime'] ?? a['created_time'] ?? '').toString(),
+              )?.millisecondsSinceEpoch ??
+              0;
+          final tB = DateTime.tryParse(
+                (b['startTime'] ?? b['createdTime'] ?? b['created_time'] ?? '').toString(),
+              )?.millisecondsSinceEpoch ??
+              0;
           return tB.compareTo(tA);
         });
 
@@ -219,8 +254,12 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
     } catch (e) {
       debugPrint('[CampaignsScreen] _loadAllData error: $e');
     } finally {
+      _isFetching = false;
       if (mounted && !silent) {
-        setState(() => _isLoading = false);
+        setState(() {
+          _isLoading = false;
+          _isPresetLoading = false;
+        });
       }
     }
   }
@@ -258,14 +297,10 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
 
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        showModalBottomSheet(
+        _showResponsiveModal(
           context: context,
-          isScrollControlled: true,
-          backgroundColor: Colors.white,
-          shape: const RoundedRectangleBorder(
-            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-          ),
-          builder: (ctx) => _DiagnosticsSheet(diag: diag),
+          maxWidth: 540,
+          child: _DiagnosticsSheet(diag: diag),
         );
       });
     }
@@ -321,6 +356,11 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
 
   @override
   Widget build(BuildContext context) {
+    final screenWidth = MediaQuery.of(context).size.width;
+    final isDesktop = screenWidth >= 1024;
+    final isTablet = screenWidth >= 640 && screenWidth < 1024;
+    final horizontalPadding = isDesktop ? 32.0 : (isTablet ? 24.0 : 16.0);
+
     return AdminGuard(
       title: 'Campaign Manager Restricted',
       message: 'Meta Ad campaigns, ad sets, and analytics are restricted strictly to Administrators.',
@@ -334,11 +374,14 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
           children: [
             Row(
               children: [
-                const Text(
-                  'Meta Ads Manager',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w800,
-                    fontSize: 17,
+                const Flexible(
+                  child: Text(
+                    'Meta Ads Manager',
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontWeight: FontWeight.w800,
+                      fontSize: 17,
+                    ),
                   ),
                 ),
                 const SizedBox(width: 6),
@@ -377,6 +420,8 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
             ),
             Text(
               _selectedAdAccountName ?? 'Account Overview & Leads',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 fontSize: 11,
                 color: AppTheme.textSecondary,
@@ -449,21 +494,73 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
           : RefreshIndicator(
-              onRefresh: _loadAllData,
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 90),
-                children: [
-                  _buildAccountSelector(),
-                  _buildMetaBillingBalanceCard(),
-                  const SizedBox(height: 14),
-                  _buildDateFilterRow(),
-                  const SizedBox(height: 14),
-                  _buildKpiMetricsGrid(),
-                  const SizedBox(height: 18),
-                  _buildTabBar(),
-                  const SizedBox(height: 14),
-                  _buildActiveTabContent(),
-                ],
+              onRefresh: () => _loadAllData(forceRefresh: true),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final contentWidth = constraints.maxWidth;
+                  final useWideHeader = contentWidth >= 880;
+                  final walletCard = _buildMetaBillingBalanceCard(
+                    marginTop: useWideHeader ? 0 : 10,
+                  );
+
+                  return ListView(
+                    padding: EdgeInsets.fromLTRB(horizontalPadding, 16, horizontalPadding, 96),
+                    children: [
+                      Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 1320),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (useWideHeader)
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(
+                                      flex: 5,
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                                        children: [
+                                          _buildAccountSelector(),
+                                          const SizedBox(height: 14),
+                                          _buildDateFilterRow(),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 16),
+                                    Expanded(
+                                      flex: 6,
+                                      child: walletCard,
+                                    ),
+                                  ],
+                                )
+                              else ...[
+                                _buildAccountSelector(),
+                                walletCard,
+                                const SizedBox(height: 14),
+                                _buildDateFilterRow(),
+                              ],
+                              const SizedBox(height: 16),
+                              if (_isPresetLoading)
+                                const Padding(
+                                  padding: EdgeInsets.only(bottom: 10),
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.all(Radius.circular(4)),
+                                    child: LinearProgressIndicator(minHeight: 3),
+                                  ),
+                                ),
+                              _buildKpiMetricsGrid(),
+                              const SizedBox(height: 20),
+                              _buildTabBar(),
+                              const SizedBox(height: 16),
+                              _buildActiveTabContent(),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
             ),
     ),
@@ -520,6 +617,12 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
                           setState(() {
                             _selectedAdAccountId = newId;
                             _selectedAdAccountName = found['name'];
+                            _selectedCampaignFilterId = null;
+                            _selectedStatusFilter = 'ALL';
+                            _campaigns = [];
+                            _adSets = [];
+                            _ads = [];
+                            _insightsSummary = {};
                           });
                           _loadAllData();
                         }
@@ -563,7 +666,7 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
     );
   }
 
-  Widget _buildMetaBillingBalanceCard() {
+  Widget _buildMetaBillingBalanceCard({double marginTop = 10}) {
     final account = _currentAccount;
     if (account == null) return const SizedBox();
 
@@ -584,7 +687,7 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
     final status = (account['status'] ?? _billingInfo['accountStatus'] ?? 'ACTIVE').toString().toUpperCase();
 
     return Container(
-      margin: const EdgeInsets.only(top: 10),
+      margin: EdgeInsets.only(top: marginTop),
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         gradient: const LinearGradient(
@@ -674,32 +777,34 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
             ],
           ),
           const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF16A34A),
-                    foregroundColor: Colors.white,
-                    minimumSize: const Size(0, 36),
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                  ),
-                  onPressed: () {
-                    MetaBillingRedirectHelper.showBillingOptions(
-                      context,
-                      adAccountId: _selectedAdAccountId ?? account['id']?.toString(),
-                      accountName: account['name']?.toString(),
-                      currentBalance: balance,
-                      currencySymbol: currencySymbol,
-                    );
-                  },
-                  icon: const Icon(Icons.add_card_rounded, size: 15),
-                  label: const Text('Add Funds / Recharge', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final isNarrow = constraints.maxWidth < 330;
+              final addFundsBtn = ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF16A34A),
+                  foregroundColor: Colors.white,
+                  minimumSize: const Size(0, 36),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
-              ),
-              const SizedBox(width: 6),
-              IconButton.filledTonal(
+                onPressed: () {
+                  MetaBillingRedirectHelper.showBillingOptions(
+                    context,
+                    adAccountId: _selectedAdAccountId ?? account['id']?.toString(),
+                    accountName: account['name']?.toString(),
+                    currentBalance: balance,
+                    currencySymbol: currencySymbol,
+                  );
+                },
+                icon: const Icon(Icons.add_card_rounded, size: 15),
+                label: const Text(
+                  'Add Funds / Recharge',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                ),
+              );
+              final devPortalBtn = IconButton.filledTonal(
                 style: IconButton.styleFrom(
                   backgroundColor: const Color(0xFF334155),
                   foregroundColor: const Color(0xFF93C5FD),
@@ -711,14 +816,13 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
                 onPressed: () => MetaBillingRedirectHelper.openMetaDevelopers(),
                 icon: const Icon(Icons.code_rounded, size: 18),
                 tooltip: 'Meta for Developers Portal',
-              ),
-              const SizedBox(width: 6),
-              OutlinedButton.icon(
+              );
+              final refreshBtn = OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
                   foregroundColor: Colors.white70,
                   side: const BorderSide(color: Color(0xFF475569)),
                   minimumSize: const Size(0, 36),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
                 onPressed: () async {
@@ -727,8 +831,31 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
                 },
                 icon: const Icon(Icons.refresh_rounded, size: 15),
                 label: const Text('Refresh', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-              ),
-            ],
+              );
+
+              if (isNarrow) {
+                return Wrap(
+                  spacing: 6,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    addFundsBtn,
+                    devPortalBtn,
+                    refreshBtn,
+                  ],
+                );
+              }
+
+              return Row(
+                children: [
+                  Expanded(child: addFundsBtn),
+                  const SizedBox(width: 6),
+                  devPortalBtn,
+                  const SizedBox(width: 6),
+                  refreshBtn,
+                ],
+              );
+            },
           ),
         ],
       ),
@@ -736,38 +863,50 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
   }
 
   Widget _buildDateFilterRow() {
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: _datePresets.map((preset) {
-          final isSelected = _selectedDatePreset == preset['key'];
-          return Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: FilterChip(
-              label: Text(preset['label']!),
-              selected: isSelected,
-              onSelected: (val) {
-                if (val && _selectedDatePreset != preset['key']) {
-                  setState(() => _selectedDatePreset = preset['key']!);
-                  _loadAllData();
-                }
-              },
-              backgroundColor: Colors.white,
-              selectedColor: const Color(0xFFEFF6FF),
-              labelStyle: TextStyle(
-                color: isSelected ? AppTheme.primary : AppTheme.textPrimary,
-                fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
-                fontSize: 12,
-              ),
-              side: BorderSide(
-                color: isSelected ? AppTheme.primary : AppTheme.border,
-              ),
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            ),
+    final chips = _datePresets.map((preset) {
+      final isSelected = _selectedDatePreset == preset['key'];
+      return FilterChip(
+        label: Text(preset['label']!),
+        selected: isSelected,
+        onSelected: (val) {
+          if (val && _selectedDatePreset != preset['key']) {
+            setState(() => _selectedDatePreset = preset['key']!);
+            _loadAllData(isPresetSwitch: true, forceRefresh: false);
+          }
+        },
+        backgroundColor: Colors.white,
+        selectedColor: const Color(0xFFEFF6FF),
+        labelStyle: TextStyle(
+          color: isSelected ? AppTheme.primary : AppTheme.textPrimary,
+          fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
+          fontSize: 12,
+        ),
+        side: BorderSide(
+          color: isSelected ? AppTheme.primary : AppTheme.border,
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      );
+    }).toList();
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= 560) {
+          return Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: chips,
           );
-        }).toList(),
-      ),
+        }
+        return SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: chips
+                .map((c) => Padding(padding: const EdgeInsets.only(right: 8), child: c))
+                .toList(),
+          ),
+        );
+      },
     );
   }
 
@@ -795,98 +934,131 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
     final double avgCpl = totalLeads > 0 ? (totalSpend / totalLeads) : 0;
     final double avgCtr = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0;
 
-    return Column(
-      children: [
-        Row(
+    final cards = [
+      _MetricCard(
+        title: 'Total Spend',
+        value: '₹${totalSpend.toStringAsFixed(0)}',
+        subtitle: 'Budget spent',
+        icon: Icons.currency_rupee_rounded,
+        accentColor: const Color(0xFF2563EB),
+      ),
+      _MetricCard(
+        title: 'Meta Leads',
+        value: '$totalLeads',
+        subtitle: 'Form signups',
+        icon: Icons.assignment_ind_outlined,
+        accentColor: const Color(0xFF16A34A),
+      ),
+      _MetricCard(
+        title: 'Cost Per Lead',
+        value: '₹${avgCpl.toStringAsFixed(1)}',
+        subtitle: 'Avg CPL',
+        icon: Icons.trending_down_rounded,
+        accentColor: const Color(0xFFD97706),
+      ),
+      _MetricCard(
+        title: 'Impressions & CTR',
+        value: '${(totalImpressions / 1000).toStringAsFixed(1)}k',
+        subtitle: '${avgCtr.toStringAsFixed(2)}% CTR',
+        icon: Icons.insights_rounded,
+        accentColor: const Color(0xFF9333EA),
+      ),
+    ];
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= 600) {
+          return Row(
+            children: [
+              for (int i = 0; i < cards.length; i++) ...[
+                Expanded(child: cards[i]),
+                if (i < cards.length - 1) const SizedBox(width: 12),
+              ],
+            ],
+          );
+        }
+
+        return Column(
           children: [
-            Expanded(
-              child: _MetricCard(
-                title: 'Total Spend',
-                value: '₹${totalSpend.toStringAsFixed(0)}',
-                subtitle: 'Budget spent',
-                icon: Icons.currency_rupee_rounded,
-                accentColor: const Color(0xFF2563EB),
-              ),
+            Row(
+              children: [
+                Expanded(child: cards[0]),
+                const SizedBox(width: 10),
+                Expanded(child: cards[1]),
+              ],
             ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _MetricCard(
-                title: 'Meta Leads',
-                value: '$totalLeads',
-                subtitle: 'Form signups',
-                icon: Icons.assignment_ind_outlined,
-                accentColor: const Color(0xFF16A34A),
-              ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(child: cards[2]),
+                const SizedBox(width: 10),
+                Expanded(child: cards[3]),
+              ],
             ),
           ],
-        ),
-        const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              child: _MetricCard(
-                title: 'Cost Per Lead',
-                value: '₹${avgCpl.toStringAsFixed(1)}',
-                subtitle: 'Avg CPL',
-                icon: Icons.trending_down_rounded,
-                accentColor: const Color(0xFFD97706),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _MetricCard(
-                title: 'Impressions & CTR',
-                value: '${(totalImpressions / 1000).toStringAsFixed(1)}k',
-                subtitle: '${avgCtr.toStringAsFixed(2)}% CTR',
-                icon: Icons.insights_rounded,
-                accentColor: const Color(0xFF9333EA),
-              ),
-            ),
-          ],
-        ),
-      ],
+        );
+      },
     );
   }
 
   Widget _buildTabBar() {
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFFF1F5F9),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: TabBar(
-        controller: _tabController,
-        onTap: (index) {
-          if (_selectedTabIndex != index) {
-            setState(() {
-              _selectedTabIndex = index;
-            });
-          }
-        },
-        labelColor: AppTheme.primary,
-        unselectedLabelColor: AppTheme.textSecondary,
-        labelStyle: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
-        unselectedLabelStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
-        indicator: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(10),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.04),
-              blurRadius: 4,
-              offset: const Offset(0, 1),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isNarrow = constraints.maxWidth < 460;
+        final tabBar = Container(
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF1F5F9),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: TabBar(
+            controller: _tabController,
+            isScrollable: isNarrow,
+            tabAlignment: isNarrow ? TabAlignment.start : TabAlignment.fill,
+            onTap: (index) {
+              if (_selectedTabIndex != index) {
+                setState(() {
+                  _selectedTabIndex = index;
+                });
+              }
+            },
+            labelColor: AppTheme.primary,
+            unselectedLabelColor: AppTheme.textSecondary,
+            labelStyle: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+            unselectedLabelStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+            indicator: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.04),
+                  blurRadius: 4,
+                  offset: const Offset(0, 1),
+                ),
+              ],
             ),
-          ],
-        ),
-        indicatorSize: TabBarIndicatorSize.tab,
-        dividerColor: Colors.transparent,
-        tabs: [
-          Tab(text: 'Campaigns (${_campaigns.length})'),
-          Tab(text: 'Ad Sets (${_adSets.length})'),
-          Tab(text: 'Ads (${_ads.length})'),
-          const Tab(text: 'Insights'),
-        ],
-      ),
+            indicatorSize: TabBarIndicatorSize.tab,
+            dividerColor: Colors.transparent,
+            tabs: [
+              Tab(text: 'Campaigns (${_campaigns.length})'),
+              Tab(text: 'Ad Sets (${_adSets.length})'),
+              Tab(text: 'Ads (${_ads.length})'),
+              const Tab(text: 'Insights'),
+            ],
+          ),
+        );
+
+        if (constraints.maxWidth >= 760) {
+          return Align(
+            alignment: Alignment.centerLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: tabBar,
+            ),
+          );
+        }
+        return tabBar;
+      },
     );
   }
 
@@ -909,28 +1081,138 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
     }
   }
 
+  Widget _buildResponsiveCardGrid(List<Widget> items) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth = constraints.maxWidth;
+        final int columns;
+        final double spacing;
+        if (maxWidth >= 1180) {
+          columns = 3;
+          spacing = 16;
+        } else if (maxWidth >= 700) {
+          columns = 2;
+          spacing = 14;
+        } else {
+          columns = 1;
+          spacing = 12;
+        }
+
+        if (columns == 1) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (int i = 0; i < items.length; i++) ...[
+                items[i],
+                if (i < items.length - 1) const SizedBox(height: 12),
+              ],
+            ],
+          );
+        }
+
+        final itemWidth = ((maxWidth - spacing * (columns - 1)) / columns) - 0.5;
+        return Wrap(
+          spacing: spacing,
+          runSpacing: spacing,
+          children: items
+              .map((item) => SizedBox(width: itemWidth, child: item))
+              .toList(),
+        );
+      },
+    );
+  }
+
+  String _campaignStatusOf(Map<String, dynamic> c) {
+    return (c['effectiveStatus'] ?? c['effective_status'] ?? c['status'] ?? 'ACTIVE')
+        .toString()
+        .toUpperCase();
+  }
+
   Widget _buildCampaignsList() {
     if (_campaigns.isEmpty) {
       return _buildEmptyTabState('No Campaigns Found', 'No campaigns match the selected filters or date range.');
     }
 
+    int activeCount = 0;
+    int pausedCount = 0;
+    int stoppedOrDeletedCount = 0;
+    for (final c in _campaigns) {
+      final s = _campaignStatusOf(c);
+      if (s == 'ACTIVE') {
+        activeCount++;
+      } else if (s == 'PAUSED' || s == 'CAMPAIGN_PAUSED' || s == 'ADSET_PAUSED') {
+        pausedCount++;
+      } else {
+        stoppedOrDeletedCount++;
+      }
+    }
+
+    final filtered = _campaigns.where((c) {
+      final s = _campaignStatusOf(c);
+      if (_selectedStatusFilter == 'ACTIVE') return s == 'ACTIVE';
+      if (_selectedStatusFilter == 'PAUSED') {
+        return s == 'PAUSED' || s == 'CAMPAIGN_PAUSED' || s == 'ADSET_PAUSED';
+      }
+      if (_selectedStatusFilter == 'STOPPED_DELETED') {
+        return s != 'ACTIVE' && s != 'PAUSED' && s != 'CAMPAIGN_PAUSED' && s != 'ADSET_PAUSED';
+      }
+      return true;
+    }).toList();
+
+    final statusFilters = [
+      {'key': 'ALL', 'label': 'All (${_campaigns.length})'},
+      {'key': 'ACTIVE', 'label': 'Active ($activeCount)'},
+      {'key': 'PAUSED', 'label': 'Paused ($pausedCount)'},
+      {'key': 'STOPPED_DELETED', 'label': 'Stopped / Deleted ($stoppedOrDeletedCount)'},
+    ];
+
     return Column(
-      children: _campaigns.map((camp) {
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 12),
-          child: _CampaignCard(
-            campaign: camp,
-            onToggleStatus: () => _toggleStatus(camp),
-            onFilterAdSets: () {
-              setState(() {
-                _selectedCampaignFilterId = camp['id'];
-                _selectedTabIndex = 1;
-              });
-              _tabController.animateTo(1);
-            },
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: statusFilters.map((f) {
+              final isSelected = _selectedStatusFilter == f['key'];
+              return Padding(
+                padding: const EdgeInsets.only(right: 8, bottom: 12),
+                child: ChoiceChip(
+                  label: Text(f['label']!),
+                  selected: isSelected,
+                  onSelected: (_) => setState(() => _selectedStatusFilter = f['key']!),
+                  selectedColor: const Color(0xFFEFF6FF),
+                  backgroundColor: Colors.white,
+                  labelStyle: TextStyle(
+                    fontSize: 12,
+                    fontWeight: isSelected ? FontWeight.w800 : FontWeight.w600,
+                    color: isSelected ? AppTheme.primary : AppTheme.textSecondary,
+                  ),
+                  side: BorderSide(color: isSelected ? AppTheme.primary : AppTheme.border),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+              );
+            }).toList(),
           ),
-        );
-      }).toList(),
+        ),
+        if (filtered.isEmpty)
+          _buildEmptyTabState('No Matching Campaigns', 'No campaigns match the selected status filter.')
+        else
+          _buildResponsiveCardGrid(
+            filtered.map((camp) {
+              return _CampaignCard(
+                campaign: camp,
+                onToggleStatus: () => _toggleStatus(camp),
+                onFilterAdSets: () {
+                  setState(() {
+                    _selectedCampaignFilterId = camp['id'];
+                    _selectedTabIndex = 1;
+                  });
+                  _tabController.animateTo(1);
+                },
+              );
+            }).toList(),
+          ),
+      ],
     );
   }
 
@@ -944,7 +1226,79 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
       );
     }
 
+    final adSetCards = _adSets.map((as) {
+      final status = (as['status'] ?? as['effectiveStatus'] ?? 'ACTIVE').toString().toUpperCase();
+      final active = status == 'ACTIVE';
+
+      return Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: AppTheme.border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(7),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: const Icon(Icons.layers_outlined, size: 18, color: AppTheme.primary),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        as['name'] ?? 'Ad Set',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+                      ),
+                      Text(
+                        'ID: ${as['id']}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                _StatusBadge(text: active ? 'Active' : 'Paused', active: active),
+              ],
+            ),
+            const SizedBox(height: 10),
+            const Divider(color: AppTheme.border),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(child: _MetricPill(label: 'Targeting', value: as['targetingSummary'] ?? 'Locations')),
+                Expanded(child: _MetricPill(label: 'Daily Budget', value: as['dailyBudget'] != null ? '₹${as['dailyBudget']}' : 'Auto')),
+                Expanded(child: _MetricPill(label: 'Leads', value: '${as['leadsCount'] ?? 0}')),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(child: _MetricPill(label: 'Impressions', value: '${as['impressions'] ?? 0}')),
+                Expanded(child: _MetricPill(label: 'Reach', value: '${as['reach'] ?? 0}')),
+                Expanded(child: _MetricPill(label: 'Clicks', value: '${as['clicks'] ?? 0}')),
+              ],
+            ),
+          ],
+        ),
+      );
+    }).toList();
+
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (_selectedCampaignFilterId != null)
           Padding(
@@ -963,68 +1317,7 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
               ],
             ),
           ),
-        ..._adSets.map((as) {
-          final status = (as['status'] ?? as['effectiveStatus'] ?? 'ACTIVE').toString().toUpperCase();
-          final active = status == 'ACTIVE';
-
-          return Container(
-            margin: const EdgeInsets.only(bottom: 12),
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: AppTheme.border),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(7),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF1F5F9),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: const Icon(Icons.layers_outlined, size: 18, color: AppTheme.primary),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(as['name'] ?? 'Ad Set', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
-                          Text('ID: ${as['id']}', style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary)),
-                        ],
-                      ),
-                    ),
-                    _StatusBadge(text: active ? 'Active' : 'Paused', active: active),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                const Divider(color: AppTheme.border),
-                const SizedBox(height: 8),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    _MetricPill(label: 'Targeting', value: as['targetingSummary'] ?? 'Locations'),
-                    _MetricPill(label: 'Daily Budget', value: as['dailyBudget'] != null ? '₹${as['dailyBudget']}' : 'Auto'),
-                    _MetricPill(label: 'Leads', value: '${as['leadsCount'] ?? 0}'),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    _MetricPill(label: 'Impressions', value: '${as['impressions'] ?? 0}'),
-                    _MetricPill(label: 'Reach', value: '${as['reach'] ?? 0}'),
-                    _MetricPill(label: 'Clicks', value: '${as['clicks'] ?? 0}'),
-                  ],
-                ),
-              ],
-            ),
-          );
-        }),
+        _buildResponsiveCardGrid(adSetCards),
       ],
     );
   }
@@ -1037,75 +1330,93 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
       );
     }
 
-    return Column(
-      children: _ads.map((ad) {
-        final status = (ad['status'] ?? ad['effectiveStatus'] ?? 'ACTIVE').toString().toUpperCase();
-        final active = status == 'ACTIVE';
-        final creative = ad['creative'] as Map<String, dynamic>? ?? {};
+    final adCards = _ads.map((ad) {
+      final status = (ad['status'] ?? ad['effectiveStatus'] ?? 'ACTIVE').toString().toUpperCase();
+      final active = status == 'ACTIVE';
+      final creative = ad['creative'] as Map<String, dynamic>? ?? {};
 
-        return Container(
-          margin: const EdgeInsets.only(bottom: 12),
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: AppTheme.border),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF8FAFC),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: AppTheme.border),
-                    ),
-                    child: creative['imageUrl'] != null
-                        ? ClipRRect(
-                            borderRadius: BorderRadius.circular(7),
-                            child: Image.network(creative['imageUrl'], fit: BoxFit.cover, errorBuilder: (context, error, stackTrace) => const Icon(Icons.image_outlined, size: 20)),
-                          )
-                        : const Icon(Icons.image_outlined, size: 20, color: AppTheme.textSecondary),
+      return Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: AppTheme.border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: AppTheme.border),
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(ad['name'] ?? 'Ad Item', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
-                        if (creative['title'] != null)
-                          Text(creative['title'], style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary), maxLines: 1, overflow: TextOverflow.ellipsis),
-                      ],
-                    ),
+                  child: creative['imageUrl'] != null
+                      ? ClipRRect(
+                          borderRadius: BorderRadius.circular(7),
+                          child: Image.network(
+                            creative['imageUrl'],
+                            fit: BoxFit.cover,
+                            errorBuilder: (context, error, stackTrace) => const Icon(Icons.image_outlined, size: 20),
+                          ),
+                        )
+                      : const Icon(Icons.image_outlined, size: 20, color: AppTheme.textSecondary),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        ad['name'] ?? 'Ad Item',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+                      ),
+                      if (creative['title'] != null)
+                        Text(
+                          creative['title'],
+                          style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                    ],
                   ),
-                  _StatusBadge(text: active ? 'Active' : 'Paused', active: active),
-                ],
-              ),
-              if (creative['body'] != null) ...[
-                const SizedBox(height: 8),
-                Text(creative['body'], style: const TextStyle(fontSize: 12, color: AppTheme.textPrimary), maxLines: 2, overflow: TextOverflow.ellipsis),
+                ),
+                const SizedBox(width: 6),
+                _StatusBadge(text: active ? 'Active' : 'Paused', active: active),
               ],
-              const SizedBox(height: 10),
-              const Divider(color: AppTheme.border),
+            ),
+            if (creative['body'] != null) ...[
               const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  _MetricPill(label: 'Impressions', value: '${ad['impressions'] ?? 0}'),
-                  _MetricPill(label: 'Clicks', value: '${ad['clicks'] ?? 0}'),
-                  _MetricPill(label: 'Spend', value: '₹${ad['spend'] ?? 0}'),
-                  _MetricPill(label: 'Leads', value: '${ad['leadsCount'] ?? 0}'),
-                ],
+              Text(
+                creative['body'],
+                style: const TextStyle(fontSize: 12, color: AppTheme.textPrimary),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
               ),
             ],
-          ),
-        );
-      }).toList(),
-    );
+            const SizedBox(height: 10),
+            const Divider(color: AppTheme.border),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(child: _MetricPill(label: 'Impressions', value: '${ad['impressions'] ?? 0}')),
+                Expanded(child: _MetricPill(label: 'Clicks', value: '${ad['clicks'] ?? 0}')),
+                Expanded(child: _MetricPill(label: 'Spend', value: '₹${ad['spend'] ?? 0}')),
+                Expanded(child: _MetricPill(label: 'Leads', value: '${ad['leadsCount'] ?? 0}')),
+              ],
+            ),
+          ],
+        ),
+      );
+    }).toList();
+
+    return _buildResponsiveCardGrid(adCards);
   }
 
   Widget _buildInsightsOverview() {
@@ -1246,9 +1557,19 @@ class _MetricPill extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: const TextStyle(fontSize: 10, color: AppTheme.textSecondary)),
+        Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 10, color: AppTheme.textSecondary),
+        ),
         const SizedBox(height: 2),
-        Text(value, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+        Text(
+          value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+        ),
       ],
     );
   }
@@ -1265,18 +1586,40 @@ class _CampaignCard extends StatelessWidget {
     this.onFilterAdSets,
   });
 
+  String _formatDateLabel(dynamic raw) {
+    if (raw == null) return 'N/A';
+    final dt = DateTime.tryParse(raw.toString())?.toLocal();
+    if (dt == null) return raw.toString();
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    final day = dt.day.toString().padLeft(2, '0');
+    final mon = months[dt.month - 1];
+    final yr = dt.year;
+    final hr = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+    final min = dt.minute.toString().padLeft(2, '0');
+    final ampm = dt.hour >= 12 ? 'PM' : 'AM';
+    return '$day $mon $yr, $hr:$min $ampm';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final status = (campaign['effectiveStatus'] ?? campaign['status'] ?? 'ACTIVE').toString().toUpperCase();
-    final bool active = status == 'ACTIVE';
+    final status = (campaign['effectiveStatus'] ?? campaign['effective_status'] ?? campaign['status'] ?? 'ACTIVE')
+        .toString()
+        .toUpperCase();
+    final bool canToggle = status == 'ACTIVE' || status == 'PAUSED';
     final leads = campaign['leadsCount'] ?? campaign['leads'] ?? 0;
     final spend = (campaign['spend'] as num?)?.toDouble() ?? 0;
-    final budgetVal = campaign['dailyBudget'] != null ? '₹${campaign['dailyBudget']}/day' : (campaign['budget'] ?? '₹1,000/day');
+    final budgetVal = campaign['dailyBudget'] != null
+        ? '₹${campaign['dailyBudget']}/day'
+        : (campaign['lifetimeBudget'] != null
+            ? '₹${campaign['lifetimeBudget']} total'
+            : (campaign['budget'] ?? 'Auto'));
     final cpl = (campaign['costPerLead'] as num?)?.toDouble() ?? (leads > 0 ? spend / leads : 0);
     final impressions = (campaign['impressions'] as num?)?.toInt() ?? 0;
     final reach = (campaign['reach'] as num?)?.toInt() ?? 0;
     final clicks = (campaign['clicks'] as num?)?.toInt() ?? 0;
     final ctr = (campaign['ctr'] as num?)?.toDouble() ?? (impressions > 0 ? (clicks / impressions) * 100 : 0);
+    final startRaw = campaign['startTime'] ?? campaign['start_time'] ?? campaign['createdTime'] ?? campaign['created_time'];
+    final stopRaw = campaign['stopTime'] ?? campaign['stop_time'];
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -1316,13 +1659,31 @@ class _CampaignCard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
                     ),
+                    const SizedBox(height: 3),
+                    Row(
+                      children: [
+                        const Icon(Icons.calendar_today_outlined, size: 11, color: AppTheme.textSecondary),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Text(
+                            stopRaw != null
+                                ? 'Start: ${_formatDateLabel(startRaw)} • End: ${_formatDateLabel(stopRaw)}'
+                                : 'Start: ${_formatDateLabel(startRaw)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 10.5, color: AppTheme.textSecondary, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                    ),
                   ],
                 ),
               ),
+              const SizedBox(width: 8),
               InkWell(
-                onTap: onToggleStatus,
+                onTap: canToggle ? onToggleStatus : null,
                 borderRadius: BorderRadius.circular(20),
-                child: _StatusBadge(text: active ? 'Active' : 'Paused', active: active),
+                child: _StatusBadge.fromStatus(status),
               ),
             ],
           ),
@@ -1357,50 +1718,102 @@ class _CampaignCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              InkWell(
-                onTap: () => _showCampaignLogsModal(context, campaign),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.receipt_long_rounded, size: 14, color: Color(0xFF0668E1)),
-                    SizedBox(width: 4),
-                    Text('Activity Logs', style: TextStyle(fontSize: 12, color: Color(0xFF0668E1), fontWeight: FontWeight.w700)),
-                  ],
-                ),
-              ),
-              InkWell(
-                onTap: () => _showCampaignFullMetricsModal(context, campaign),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.insights_rounded, size: 14, color: Color(0xFF10B981)),
-                    SizedBox(width: 4),
-                    Text('Full Meta Metrics', style: TextStyle(fontSize: 12, color: Color(0xFF10B981), fontWeight: FontWeight.w700)),
-                  ],
-                ),
-              ),
-              if (onFilterAdSets != null)
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              spacing: 12,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
                 InkWell(
-                  onTap: onFilterAdSets,
+                  onTap: () => _showCampaignLogsModal(context, campaign),
                   child: const Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text('View Ad Sets', style: TextStyle(fontSize: 12, color: AppTheme.primary, fontWeight: FontWeight.w700)),
-                      SizedBox(width: 3),
-                      Icon(Icons.arrow_forward_ios_rounded, size: 11, color: AppTheme.primary),
+                      Icon(Icons.receipt_long_rounded, size: 14, color: Color(0xFF0668E1)),
+                      SizedBox(width: 4),
+                      Text('Activity Logs', style: TextStyle(fontSize: 12, color: Color(0xFF0668E1), fontWeight: FontWeight.w700)),
                     ],
                   ),
                 ),
-            ],
+                InkWell(
+                  onTap: () => _showCampaignFullMetricsModal(context, campaign),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.insights_rounded, size: 14, color: Color(0xFF10B981)),
+                      SizedBox(width: 4),
+                      Text('Full Meta Metrics', style: TextStyle(fontSize: 12, color: Color(0xFF10B981), fontWeight: FontWeight.w700)),
+                    ],
+                  ),
+                ),
+                if (onFilterAdSets != null)
+                  InkWell(
+                    onTap: onFilterAdSets,
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text('View Ad Sets', style: TextStyle(fontSize: 12, color: AppTheme.primary, fontWeight: FontWeight.w700)),
+                        SizedBox(width: 3),
+                        Icon(Icons.arrow_forward_ios_rounded, size: 11, color: AppTheme.primary),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
           ),
         ],
       ),
     );
   }
 }
+
+  void _showResponsiveModal({
+    required BuildContext context,
+    required Widget child,
+    double maxWidth = 680,
+    double? maxHeightFactor,
+  }) {
+    final size = MediaQuery.of(context).size;
+    if (size.width >= 600) {
+      showDialog(
+        context: context,
+        builder: (ctx) => Dialog(
+          backgroundColor: Colors.white,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: maxWidth,
+              maxHeight: size.height * (maxHeightFactor ?? 0.85),
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(20),
+              child: child,
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => maxHeightFactor != null
+          ? SizedBox(
+              height: size.height * maxHeightFactor,
+              child: child,
+            )
+          : child,
+    );
+  }
 
   void _showCampaignLogsModal(BuildContext context, Map<String, dynamic> campaign) {
     final name = campaign['name'] ?? 'Campaign';
@@ -1448,18 +1861,15 @@ class _CampaignCard extends StatelessWidget {
       },
     ];
 
-    showModalBottomSheet(
+    _showResponsiveModal(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => Container(
-        height: MediaQuery.of(context).size.height * 0.72,
-        decoration: const BoxDecoration(
+      maxWidth: 680,
+      maxHeightFactor: 0.76,
+      child: Builder(
+        builder: (ctx) => Container(
           color: Colors.white,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-        ),
-        padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-        child: Column(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Center(
@@ -1609,6 +2019,7 @@ class _CampaignCard extends StatelessWidget {
             ),
           ],
         ),
+        ),
       ),
     );
   }
@@ -1637,18 +2048,15 @@ class _CampaignCard extends StatelessWidget {
     final startTime = campaign['startTime'] ?? campaign['start_time'] ?? createdTime;
     final adsManagerUrl = 'https://adsmanager.facebook.com/adsmanager/manage/campaigns?act=1593227015623724&selected_campaign_ids=$id';
 
-    showModalBottomSheet(
+    _showResponsiveModal(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => Container(
-        height: MediaQuery.of(context).size.height * 0.85,
-        decoration: const BoxDecoration(
+      maxWidth: 740,
+      maxHeightFactor: 0.85,
+      child: Builder(
+        builder: (ctx) => Container(
           color: Colors.white,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-        ),
-        padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-        child: Column(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Center(
@@ -1705,45 +2113,30 @@ class _CampaignCard extends StatelessWidget {
                   children: [
                     const Text('CORE FINANCIALS & BUDGET', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Color(0xFF64748B), letterSpacing: 0.5)),
                     const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(child: _buildMetricTile('Total Spent', '₹${spend.toStringAsFixed(2)}', Icons.payments_outlined, const Color(0xFF0668E1))),
-                        const SizedBox(width: 8),
-                        Expanded(child: _buildMetricTile('Daily Budget', dailyBudget, Icons.account_balance_wallet_outlined, const Color(0xFF10B981))),
-                        const SizedBox(width: 8),
-                        Expanded(child: _buildMetricTile('Cost / Lead', '₹${cpl.toStringAsFixed(2)}', Icons.price_check_rounded, const Color(0xFFF59E0B))),
-                      ],
-                    ),
+                    _buildResponsiveMetricTiles([
+                      _buildMetricTile('Total Spent', '₹${spend.toStringAsFixed(2)}', Icons.payments_outlined, const Color(0xFF0668E1)),
+                      _buildMetricTile('Daily Budget', dailyBudget, Icons.account_balance_wallet_outlined, const Color(0xFF10B981)),
+                      _buildMetricTile('Cost / Lead', '₹${cpl.toStringAsFixed(2)}', Icons.price_check_rounded, const Color(0xFFF59E0B)),
+                    ]),
                     const SizedBox(height: 16),
                     const Text('AUDIENCE DELIVERY & EXPOSURE', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Color(0xFF64748B), letterSpacing: 0.5)),
                     const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(child: _buildMetricTile('Impressions', '$impressions', Icons.visibility_outlined, const Color(0xFF3B82F6))),
-                        const SizedBox(width: 8),
-                        Expanded(child: _buildMetricTile('Reach', '$reach', Icons.people_outline, const Color(0xFF8B5CF6))),
-                        const SizedBox(width: 8),
-                        Expanded(child: _buildMetricTile('Frequency', '${frequency.toStringAsFixed(2)}x', Icons.repeat_rounded, const Color(0xFFEC4899))),
-                        const SizedBox(width: 8),
-                        Expanded(child: _buildMetricTile('CPM', '₹${cpm.toStringAsFixed(1)}', Icons.stacked_bar_chart_rounded, const Color(0xFF14B8A6))),
-                      ],
-                    ),
+                    _buildResponsiveMetricTiles([
+                      _buildMetricTile('Impressions', '$impressions', Icons.visibility_outlined, const Color(0xFF3B82F6)),
+                      _buildMetricTile('Reach', '$reach', Icons.people_outline, const Color(0xFF8B5CF6)),
+                      _buildMetricTile('Frequency', '${frequency.toStringAsFixed(2)}x', Icons.repeat_rounded, const Color(0xFFEC4899)),
+                      _buildMetricTile('CPM', '₹${cpm.toStringAsFixed(1)}', Icons.stacked_bar_chart_rounded, const Color(0xFF14B8A6)),
+                    ]),
                     const SizedBox(height: 16),
                     const Text('ENGAGEMENT & CLICKS', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Color(0xFF64748B), letterSpacing: 0.5)),
                     const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(child: _buildMetricTile('Total Clicks', '$clicks', Icons.ads_click_rounded, const Color(0xFF0284C7))),
-                        const SizedBox(width: 8),
-                        Expanded(child: _buildMetricTile('Unique Clicks', '$uniqueClicks', Icons.fingerprint_rounded, const Color(0xFF6366F1))),
-                        const SizedBox(width: 8),
-                        Expanded(child: _buildMetricTile('Link Clicks', '$inlineClicks', Icons.link_rounded, const Color(0xFF0D9488))),
-                        const SizedBox(width: 8),
-                        Expanded(child: _buildMetricTile('CTR', '${ctr.toStringAsFixed(2)}%', Icons.trending_up_rounded, const Color(0xFF16A34A))),
-                        const SizedBox(width: 8),
-                        Expanded(child: _buildMetricTile('CPC', '₹${cpc.toStringAsFixed(2)}', Icons.monetization_on_outlined, const Color(0xFFF97316))),
-                      ],
-                    ),
+                    _buildResponsiveMetricTiles([
+                      _buildMetricTile('Total Clicks', '$clicks', Icons.ads_click_rounded, const Color(0xFF0284C7)),
+                      _buildMetricTile('Unique Clicks', '$uniqueClicks', Icons.fingerprint_rounded, const Color(0xFF6366F1)),
+                      _buildMetricTile('Link Clicks', '$inlineClicks', Icons.link_rounded, const Color(0xFF0D9488)),
+                      _buildMetricTile('CTR', '${ctr.toStringAsFixed(2)}%', Icons.trending_up_rounded, const Color(0xFF16A34A)),
+                      _buildMetricTile('CPC', '₹${cpc.toStringAsFixed(2)}', Icons.monetization_on_outlined, const Color(0xFFF97316)),
+                    ]),
                     const SizedBox(height: 16),
                     const Text('CONVERSIONS & MESSAGING LEADS', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Color(0xFF64748B), letterSpacing: 0.5)),
                     const SizedBox(height: 8),
@@ -1828,7 +2221,31 @@ class _CampaignCard extends StatelessWidget {
             ),
           ],
         ),
+        ),
       ),
+    );
+  }
+
+  Widget _buildResponsiveMetricTiles(List<Widget> tiles) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth = constraints.maxWidth;
+        final int columns;
+        if (maxWidth >= 560) {
+          columns = tiles.length.clamp(3, 5);
+        } else if (maxWidth >= 360) {
+          columns = tiles.length >= 4 ? 2 : tiles.length;
+        } else {
+          columns = 2;
+        }
+        const spacing = 8.0;
+        final tileWidth = ((maxWidth - spacing * (columns - 1)) / columns) - 0.5;
+        return Wrap(
+          spacing: spacing,
+          runSpacing: spacing,
+          children: tiles.map((t) => SizedBox(width: tileWidth, child: t)).toList(),
+        );
+      },
     );
   }
 
@@ -1859,7 +2276,15 @@ class _CampaignCard extends StatelessWidget {
         Icon(icon, size: 16, color: color),
         const SizedBox(width: 8),
         Expanded(child: Text(label, style: const TextStyle(fontSize: 12, color: Color(0xFF475569), fontWeight: FontWeight.w600))),
-        Text(value, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A))),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Text(
+            value,
+            textAlign: TextAlign.end,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+          ),
+        ),
       ],
     );
   }
@@ -1886,17 +2311,65 @@ class _CampaignStat extends StatelessWidget {
 class _StatusBadge extends StatelessWidget {
   final String text;
   final bool active;
+  final Color? fgColor;
+  final Color? bgColor;
+  final Color? borderColor;
 
-  const _StatusBadge({required this.text, required this.active});
+  const _StatusBadge({
+    required this.text,
+    required this.active,
+    this.fgColor,
+    this.bgColor,
+    this.borderColor,
+  });
+
+  factory _StatusBadge.fromStatus(String rawStatus) {
+    final s = rawStatus.toUpperCase();
+    if (s == 'ACTIVE') {
+      return const _StatusBadge(text: 'Active', active: true);
+    }
+    if (s == 'DELETED') {
+      return const _StatusBadge(
+        text: 'Deleted',
+        active: false,
+        fgColor: Color(0xFFDC2626),
+        bgColor: Color(0xFFFEF2F2),
+        borderColor: Color(0xFFFECACA),
+      );
+    }
+    if (s == 'ARCHIVED') {
+      return const _StatusBadge(
+        text: 'Stopped',
+        active: false,
+        fgColor: Color(0xFF475569),
+        bgColor: Color(0xFFF1F5F9),
+        borderColor: Color(0xFFCBD5E1),
+      );
+    }
+    if (s == 'WITH_ISSUES') {
+      return const _StatusBadge(
+        text: 'Issues',
+        active: false,
+        fgColor: Color(0xFFDC2626),
+        bgColor: Color(0xFFFEF2F2),
+        borderColor: Color(0xFFFECACA),
+      );
+    }
+    return const _StatusBadge(text: 'Paused', active: false);
+  }
 
   @override
   Widget build(BuildContext context) {
+    final fg = fgColor ?? (active ? const Color(0xFF16A34A) : const Color(0xFFEA580C));
+    final bg = bgColor ?? (active ? const Color(0xFFF0FDF4) : const Color(0xFFFFF7ED));
+    final border = borderColor ?? (active ? const Color(0xFFBBF7D0) : const Color(0xFFFED7AA));
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
       decoration: BoxDecoration(
-        color: active ? const Color(0xFFF0FDF4) : const Color(0xFFFFF7ED),
+        color: bg,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: active ? const Color(0xFFBBF7D0) : const Color(0xFFFED7AA)),
+        border: Border.all(color: border),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1906,7 +2379,7 @@ class _StatusBadge extends StatelessWidget {
             height: 6,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: active ? const Color(0xFF16A34A) : const Color(0xFFEA580C),
+              color: fg,
             ),
           ),
           const SizedBox(width: 5),
@@ -1915,7 +2388,7 @@ class _StatusBadge extends StatelessWidget {
             style: TextStyle(
               fontSize: 11,
               fontWeight: FontWeight.w700,
-              color: active ? const Color(0xFF16A34A) : const Color(0xFFEA580C),
+              color: fg,
             ),
           ),
         ],
@@ -1983,7 +2456,15 @@ class _DiagnosticsSheet extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           Text(label, style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
-          Text(value, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+          const SizedBox(width: 12),
+          Flexible(
+            child: Text(
+              value,
+              textAlign: TextAlign.end,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+            ),
+          ),
         ],
       ),
     );
@@ -1996,8 +2477,14 @@ class _DiagnosticsSheet extends StatelessWidget {
         children: [
           Icon(granted ? Icons.check_circle_rounded : Icons.cancel_rounded, size: 16, color: granted ? const Color(0xFF16A34A) : const Color(0xFFDC2626)),
           const SizedBox(width: 8),
-          Text(permission, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-          const Spacer(),
+          Expanded(
+            child: Text(
+              permission,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ),
+          const SizedBox(width: 8),
           Text(granted ? 'Granted' : 'Missing', style: TextStyle(fontSize: 11, color: granted ? const Color(0xFF16A34A) : const Color(0xFFDC2626), fontWeight: FontWeight.bold)),
         ],
       ),

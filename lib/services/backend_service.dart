@@ -23,8 +23,12 @@ class BackendService {
   static const String _defaultCloudUrl = 'https://eligible-backend.onrender.com/api';
   String _baseUrl = _defaultCloudUrl;
 
+  // Persistent HTTP client reuses TCP/TLS connections and avoids repeated DNS lookups
+  final http.Client _client = http.Client();
+
   // In-memory client cache for lightning speed instantaneous responses (0ms)
   final Map<String, _CacheEntry> _cache = {};
+  final Map<String, Future<Map<String, dynamic>>> _inFlightLiveSync = {};
 
   void clearMetaCache() {
     _cache.clear();
@@ -302,7 +306,7 @@ class BackendService {
     final cleanPath = path.startsWith('/') ? path.substring(1) : path;
     final uri = Uri.parse('$_baseUrl/$cleanPath').replace(queryParameters: query?.isNotEmpty == true ? query : null);
     try {
-      final res = await http.get(uri).timeout(timeout);
+      final res = await _client.get(uri).timeout(timeout);
       if (res.statusCode == 200) return res;
     } catch (e) {
       debugPrint('[BackendService] Request to $_baseUrl/$cleanPath note: $e');
@@ -315,7 +319,7 @@ class BackendService {
 
     try {
       final altUri = Uri.parse('$alternate/$cleanPath').replace(queryParameters: query?.isNotEmpty == true ? query : null);
-      final altRes = await http.get(altUri).timeout(const Duration(seconds: 4));
+      final altRes = await _client.get(altUri).timeout(const Duration(seconds: 4));
       if (altRes.statusCode == 200) {
         _baseUrl = alternate;
         debugPrint('[BackendService] 🔄 Auto-switched to active backend: $_baseUrl');
@@ -355,25 +359,45 @@ class BackendService {
   Future<Map<String, dynamic>> getMetaLiveSync({
     String? adAccountId,
     String datePreset = 'maximum',
-    bool forceRefresh = true,
+    bool forceRefresh = false,
   }) async {
-    try {
-      final query = <String, String>{
-        if (adAccountId != null && adAccountId.isNotEmpty) 'adAccountId': adAccountId,
-        'datePreset': datePreset,
-        'forceRefresh': forceRefresh.toString(),
-      };
-      final res = await _safeGet('meta/live-sync', query: query, timeout: const Duration(seconds: 20));
-      if (res != null && res.statusCode == 200) {
-        final data = jsonDecode(res.body);
-        if (data['success'] == true && data['data'] is Map<String, dynamic>) {
-          return Map<String, dynamic>.from(data['data']);
-        }
-      }
-    } catch (e) {
-      debugPrint('[BackendService] getMetaLiveSync error: $e');
+    final cacheKey = 'meta_live_sync_${adAccountId ?? ""}_$datePreset';
+    if (!forceRefresh && _cache.containsKey(cacheKey) && _cache[cacheKey]!.isValid) {
+      return Map<String, dynamic>.from(_cache[cacheKey]!.data as Map);
     }
-    return {};
+
+    if (!forceRefresh && _inFlightLiveSync.containsKey(cacheKey)) {
+      return _inFlightLiveSync[cacheKey]!;
+    }
+
+    final future = () async {
+      try {
+        final query = <String, String>{
+          if (adAccountId != null && adAccountId.isNotEmpty) 'adAccountId': adAccountId,
+          'datePreset': datePreset,
+          'forceRefresh': forceRefresh.toString(),
+        };
+        final res = await _safeGet('meta/live-sync', query: query, timeout: const Duration(seconds: 20));
+        if (res != null && res.statusCode == 200) {
+          final data = jsonDecode(res.body);
+          if (data['success'] == true && data['data'] is Map<String, dynamic>) {
+            final result = Map<String, dynamic>.from(data['data']);
+            _cache[cacheKey] = _CacheEntry(result, ttl: const Duration(minutes: 3));
+            return result;
+          }
+        }
+      } catch (e) {
+        debugPrint('[BackendService] getMetaLiveSync error: $e');
+      } finally {
+        _inFlightLiveSync.remove(cacheKey);
+      }
+      return <String, dynamic>{};
+    }();
+
+    if (!forceRefresh) {
+      _inFlightLiveSync[cacheKey] = future;
+    }
+    return future;
   }
 
   /// Retrieve Meta Campaigns with live metrics & date filters with client caching
