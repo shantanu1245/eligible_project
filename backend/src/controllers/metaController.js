@@ -526,7 +526,7 @@ async getStatus(req, res) {
             metaService.getAds(targetAccountId, { forceRefresh: isForce, datePreset }),
             metaService.getAdAccountBilling(targetAccountId, { forceRefresh: isForce }),
             metaService.getInsights({ adAccountId: targetAccountId, forceRefresh: isForce, datePreset }),
-            Promise.resolve(metaService.getSyncStatus()),
+            Promise.resolve(metaService.lastSyncInfo || {}),
           ]);
 
           return {
