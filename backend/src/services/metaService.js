@@ -1000,7 +1000,7 @@ async getAdAccounts() {
    */
   async createLeadGenForm({ pageId = this.pageId, name = 'Eligible Loan Application' } = {}) {
     if (!this.isConfigured() || !pageId) {
-      return { id: `sim_form_${Date.now()}`, name: `${name} (Simulated)`, status: 'ACTIVE' };
+      throw new Error('Meta Marketing API or Page ID is not configured. Cannot create Lead Generation form.');
     }
     try {
       const pageToken = await this.getPageAccessToken(pageId);
