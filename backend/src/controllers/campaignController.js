@@ -115,6 +115,7 @@ const CampaignController = {
       console.error('❌ [Campaign Creation Error]:', err.message);
       res.status(err.statusCode || 500).json({
         success: false,
+        message: err.message,
         error: err.message,
         details: err.metaError || null,
       });
