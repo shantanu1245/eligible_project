@@ -1660,6 +1660,7 @@ async getAdAccounts() {
     const normalizedCategory = this._normalizeSpecialAdCategory(specialAdCategory);
     const targetAccountId = String(adAccountId || this.adAccountId || '').trim();
     const formattedAccountId = targetAccountId.startsWith('act_') ? targetAccountId : `act_${targetAccountId}`;
+    const resolvedPageId = (pageId && String(pageId).trim()) || this.pageId;
 
     const logs = [];
     const nowIso = () => new Date().toISOString();
@@ -1716,33 +1717,35 @@ async getAdAccounts() {
         minAge,
         maxAge,
         gender,
-        pageId,
+        pageId: resolvedPageId,
         specialAdCategory: normalizedCategory,
         optimizationGoal: formId ? 'LEAD_GENERATION' : 'LINK_CLICKS',
         adAccountId: formattedAccountId,
         status,
       });
 
-      if (pageId) {
-        creativeResult = await this.createAdCreative({
-          name,
-          pageId,
-          leadFormId: formId || null,
-          headline,
-          bodyText,
-          imageUrl,
-          imageHash,
-          adAccountId: formattedAccountId,
-        });
-
-        adResult = await this.createAd({
-          name,
-          adsetId: adSetResult.id,
-          creativeId: creativeResult.id,
-          adAccountId: formattedAccountId,
-          status,
-        });
+      if (!resolvedPageId) {
+        throw new Error('Facebook Page ID is missing. Cannot create Ad Creative and Ad.');
       }
+
+      creativeResult = await this.createAdCreative({
+        name,
+        pageId: resolvedPageId,
+        leadFormId: formId || null,
+        headline,
+        bodyText,
+        imageUrl,
+        imageHash,
+        adAccountId: formattedAccountId,
+      });
+
+      adResult = await this.createAd({
+        name,
+        adsetId: adSetResult.id,
+        creativeId: creativeResult.id,
+        adAccountId: formattedAccountId,
+        status,
+      });
     } catch (err) {
       // Roll back partial Meta campaign so no orphan empty campaigns remain on the account
       if (campaignId) {
