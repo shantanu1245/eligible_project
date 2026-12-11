@@ -1693,12 +1693,13 @@ async getAdAccounts() {
     }
 
     let campaignId = null;
+    let campaignResult = null;
     let adSetResult = null;
     let creativeResult = null;
     let adResult = null;
 
     try {
-      const campaignResult = await this.createCampaign({
+      campaignResult = await this.createCampaign({
         name,
         objective: formId ? 'OUTCOME_LEADS' : 'OUTCOME_TRAFFIC',
         specialAdCategory: normalizedCategory,
