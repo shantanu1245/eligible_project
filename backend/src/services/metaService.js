@@ -1394,17 +1394,35 @@ async getAdAccounts() {
    * Backward Compatibility CRM Campaign Methods
    * Preserves existing CRM campaign creation and status toggle logic
    */
+  _normalizeSpecialAdCategory(specialAdCategory) {
+    const raw = String(specialAdCategory || 'FINANCIAL_PRODUCTS_SERVICES').trim().toUpperCase();
+    if (!raw || raw === 'CREDIT' || raw === 'LOAN' || raw === 'LOANS' || raw === 'FINANCIAL') {
+      return 'FINANCIAL_PRODUCTS_SERVICES';
+    }
+    return raw;
+  }
+
   async createCampaign(params) {
     if (!this.isConfigured()) {
-      return { id: `sim_camp_${Date.now()}`, ...params };
+      throw new Error('Meta Marketing API is not configured. Please set META_ACCESS_TOKEN and META_AD_ACCOUNT_ID.');
     }
-    const { name, objective = 'OUTCOME_LEADS', status = 'ACTIVE', specialAdCategory } = params;
-    const category = specialAdCategory || 'CREDIT';
-    return await this._request('POST', `/${this.adAccountId}/campaigns`, {
+    const {
+      name,
+      objective = 'OUTCOME_LEADS',
+      status = 'ACTIVE',
+      specialAdCategory,
+      adAccountId = this.adAccountId,
+    } = params;
+    const category = this._normalizeSpecialAdCategory(specialAdCategory);
+    const targetAccount = String(adAccountId || this.adAccountId).trim();
+    const formattedAccount = targetAccount.startsWith('act_') ? targetAccount : `act_${targetAccount}`;
+
+    return await this._request('POST', `/${formattedAccount}/campaigns`, {
       name,
       objective,
       status,
       special_ad_categories: [category],
+      is_adset_budget_sharing_enabled: false,
     });
   }
 
@@ -1414,13 +1432,7 @@ async getAdAccounts() {
    */
   async uploadAdImage({ imageBase64, filename = 'ad_creative.jpg' }) {
     if (!this.isConfigured()) {
-      const mockHash = crypto.createHash('md5').update(Date.now().toString()).digest('hex');
-      return {
-        success: true,
-        hash: mockHash,
-        url: 'https://images.unsplash.com/photo-1554224155-8d04cb21cd6c?w=1080',
-        simulated: true,
-      };
+      throw new Error('Meta Marketing API is not configured. Cannot upload ad image.');
     }
 
     try {
@@ -1462,7 +1474,7 @@ async getAdAccounts() {
 
   async createAdSet(params) {
     if (!this.isConfigured()) {
-      return { id: `sim_adset_${Date.now()}`, ...params };
+      throw new Error('Meta Marketing API is not configured. Cannot create Ad Set.');
     }
     const {
       campaignId,
@@ -1473,13 +1485,19 @@ async getAdAccounts() {
       minAge,
       maxAge,
       gender,
-      interests,
       pageId = this.pageId,
+      specialAdCategory = 'FINANCIAL_PRODUCTS_SERVICES',
+      optimizationGoal = 'LEAD_GENERATION',
+      adAccountId = this.adAccountId,
       status = 'ACTIVE',
     } = params;
-    const startTime = new Date(Date.now() + 60000).toISOString();
+    const startTime = new Date(Date.now() + 120000).toISOString();
+    const normalizedCategory = this._normalizeSpecialAdCategory(specialAdCategory);
+    const isRestrictedCategory = normalizedCategory !== 'NONE';
+    const targetAccount = String(adAccountId || this.adAccountId).trim();
+    const formattedAccount = targetAccount.startsWith('act_') ? targetAccount : `act_${targetAccount}`;
 
-    // Parse targeting: Extract 6-digit Indian PIN codes, separate ISO country codes
+    // Parse targeting: Extract 2-letter ISO country codes; omit ZIPs for restricted special ad categories
     const countries = [];
     const zips = [];
     const rawLocs = Array.isArray(targetLocations)
@@ -1492,7 +1510,7 @@ async getAdAccounts() {
       if (!loc) continue;
       const str = String(loc).trim();
       const pinMatches = str.match(/\b\d{6}\b/g);
-      if (pinMatches) {
+      if (pinMatches && !isRestrictedCategory) {
         for (const pin of pinMatches) {
           zips.push({ key: `IN:${pin}` });
         }
@@ -1501,61 +1519,88 @@ async getAdAccounts() {
       }
     }
 
-    if (countries.length === 0) {
+    if (countries.length === 0 && zips.length === 0) {
       countries.push('IN');
     }
 
-    const geoLocations = { countries };
+    const geoLocations = {};
     if (zips.length > 0) {
       geoLocations.zips = zips;
+    } else {
+      geoLocations.countries = countries;
     }
 
     const targeting = {
       geo_locations: geoLocations,
+      targeting_automation: { advantage_audience: 0 },
     };
 
-    if (minAge) {
-      targeting.age_min = Math.max(18, Math.min(65, parseInt(minAge, 10)));
-    }
-    if (maxAge) {
-      targeting.age_max = Math.max(18, Math.min(65, parseInt(maxAge, 10)));
-    }
-
-    if (gender) {
-      const gUpper = String(gender).toUpperCase();
-      if (gUpper === 'MEN' || gUpper === 'MALE') {
-        targeting.genders = [1];
-      } else if (gUpper === 'WOMEN' || gUpper === 'FEMALE') {
-        targeting.genders = [2];
+    // Meta Special Ad Categories (FINANCIAL_PRODUCTS_SERVICES, HOUSING, EMPLOYMENT) forbid custom age/gender
+    if (!isRestrictedCategory) {
+      if (minAge) {
+        targeting.age_min = Math.max(18, Math.min(65, parseInt(minAge, 10)));
+      }
+      if (maxAge) {
+        targeting.age_max = Math.max(18, Math.min(65, parseInt(maxAge, 10)));
+      }
+      if (gender) {
+        const gUpper = String(gender).toUpperCase();
+        if (gUpper === 'MEN' || gUpper === 'MALE') {
+          targeting.genders = [1];
+        } else if (gUpper === 'WOMEN' || gUpper === 'FEMALE') {
+          targeting.genders = [2];
+        }
       }
     }
 
-    return await this._request('POST', `/${this.adAccountId}/adsets`, {
+    const effectiveBudgetInr = Math.max(100, Number(dailyBudget) || 100);
+    const payload = {
       name: `${name} - Ad Set`,
       campaign_id: campaignId,
-      daily_budget: Math.round(Number(dailyBudget) * 100),
+      daily_budget: Math.round(effectiveBudgetInr * 100),
       billing_event: 'IMPRESSIONS',
-      optimization_goal: 'LEAD_GENERATION',
+      optimization_goal: optimizationGoal,
       bid_strategy: 'LOWEST_COST_WITHOUT_CAP',
       start_time: startTime,
       status,
-      promoted_object: { page_id: pageId },
       targeting,
-    });
+    };
+    if (pageId && optimizationGoal === 'LEAD_GENERATION') {
+      payload.promoted_object = { page_id: pageId };
+    }
+
+    return await this._request('POST', `/${formattedAccount}/adsets`, payload);
   }
 
-  async createAdCreative({ name, pageId = this.pageId, leadFormId, headline, bodyText, imageUrl, imageHash }) {
+  async createAdCreative({
+    name,
+    pageId = this.pageId,
+    leadFormId,
+    headline,
+    bodyText,
+    imageUrl,
+    imageHash,
+    adAccountId = this.adAccountId,
+  }) {
     if (!this.isConfigured()) {
-      return { id: `sim_creative_${Date.now()}`, name };
+      throw new Error('Meta Marketing API is not configured. Cannot create Ad Creative.');
     }
+    const targetAccount = String(adAccountId || this.adAccountId).trim();
+    const formattedAccount = targetAccount.startsWith('act_') ? targetAccount : `act_${targetAccount}`;
+
     const linkData = {
-      call_to_action: {
-        type: 'SIGN_UP',
-        value: { lead_gen_form_id: leadFormId },
-      },
-      link: `http://facebook.com/${pageId}`,
-      message: bodyText || 'Discover premier residential and commercial properties with Eligible CRM.',
-      name: headline || 'Exclusive Property Enquiries & Tours',
+      call_to_action: leadFormId
+        ? {
+            type: 'SIGN_UP',
+            value: { lead_gen_form_id: leadFormId },
+          }
+        : {
+            type: 'LEARN_MORE',
+            value: { link: 'https://www.theeligible.in' },
+          },
+      link: leadFormId ? `https://www.facebook.com/${pageId}` : 'https://www.theeligible.in',
+      message: bodyText || 'Check your loan eligibility in 2 minutes. Quick paperless sanction guaranteed.',
+      name: headline || 'Instant Loan Approval - Apply Now',
     };
 
     if (imageHash) {
@@ -1573,20 +1618,22 @@ async getAdAccounts() {
         link_data: linkData,
       },
     };
-    return await this._request('POST', `/${this.adAccountId}/adcreatives`, payload);
+    return await this._request('POST', `/${formattedAccount}/adcreatives`, payload);
   }
 
-  async createAd({ name, adsetId, creativeId, status = 'ACTIVE' }) {
+  async createAd({ name, adsetId, creativeId, status = 'ACTIVE', adAccountId = this.adAccountId }) {
     if (!this.isConfigured()) {
-      return { id: `sim_ad_${Date.now()}`, name, adsetId, creativeId, status };
+      throw new Error('Meta Marketing API is not configured. Cannot create Ad.');
     }
+    const targetAccount = String(adAccountId || this.adAccountId).trim();
+    const formattedAccount = targetAccount.startsWith('act_') ? targetAccount : `act_${targetAccount}`;
     const payload = {
       name: `${name} - Ad`,
       adset_id: adsetId,
       creative: { creative_id: creativeId },
       status,
     };
-    return await this._request('POST', `/${this.adAccountId}/ads`, payload);
+    return await this._request('POST', `/${formattedAccount}/ads`, payload);
   }
 
   async createFullLeadCampaign(params) {
@@ -1605,97 +1652,120 @@ async getAdAccounts() {
       interests,
       pageId = this.pageId,
       formId,
-      specialAdCategory = 'CREDIT',
+      specialAdCategory = 'FINANCIAL_PRODUCTS_SERVICES',
+      adAccountId = this.adAccountId,
       status = 'ACTIVE',
     } = params;
+
+    const normalizedCategory = this._normalizeSpecialAdCategory(specialAdCategory);
+    const targetAccountId = String(adAccountId || this.adAccountId || '').trim();
+    const formattedAccountId = targetAccountId.startsWith('act_') ? targetAccountId : `act_${targetAccountId}`;
 
     const logs = [];
     const nowIso = () => new Date().toISOString();
 
     console.log('\n=======================================================');
-    console.log(`🚀 [META ADS DEPLOYMENT] Initiating Campaign: "${name}"`);
+    console.log(`🚀 [META ADS DEPLOYMENT] Initiating LIVE Campaign: "${name}"`);
+    console.log(`   • Ad Account:      ${formattedAccountId}`);
+    console.log(`   • Category:        ${normalizedCategory}`);
     console.log(`   • Daily Budget:    ₹${dailyBudget}/day`);
     console.log(`   • Platform:        ${platform}`);
     console.log(`   • Target Locations:`, targetLocations);
-    console.log(`   • Lead Form ID:    ${formId || 'Default'}`);
+    console.log(`   • Lead Form ID:    ${formId || 'None (Link Clicks CTA)'}`);
     console.log('-------------------------------------------------------');
 
-    console.log(`🚀 [MetaService] Initiating campaign creation: "${name}" (Budget: ₹${dailyBudget}/day, Form: ${formId || 'none'})`);
+    if (!this.isConfigured()) {
+      const err = new Error('Meta Marketing API is not configured. Cannot create real Meta campaign.');
+      err.statusCode = 400;
+      throw err;
+    }
 
     // Verify sufficient balance before creating
-    if (this.isConfigured()) {
-      const billing = await this.getAdAccountBilling(params.adAccountId || this.adAccountId);
-      if (billing.isPrepaid && billing.availableBalance < Number(dailyBudget)) {
-        const err = new Error(
-          `Insufficient Meta Ad Account balance. Current available balance is ₹${billing.availableBalance.toFixed(2)}, but daily budget is ₹${dailyBudget}. Please recharge your Meta Wallet before publishing.`
-        );
-        err.statusCode = 402;
-        err.code = 'INSUFFICIENT_FUNDS';
-        err.billing = billing;
-        throw err;
-      }
+    const billing = await this.getAdAccountBilling(formattedAccountId, { forceRefresh: true });
+    if (billing.isPrepaid && billing.availableBalance < Number(dailyBudget)) {
+      const err = new Error(
+        `Insufficient Meta Ad Account balance. Current available balance is ₹${billing.availableBalance.toFixed(2)}, but daily budget is ₹${dailyBudget}. Please recharge your Meta Wallet before publishing.`
+      );
+      err.statusCode = 402;
+      err.code = 'INSUFFICIENT_FUNDS';
+      err.billing = billing;
+      throw err;
     }
 
-    let campaignResult;
+    let campaignId = null;
+    let adSetResult = null;
+    let creativeResult = null;
+    let adResult = null;
+
     try {
-      campaignResult = await this.createCampaign({
+      const campaignResult = await this.createCampaign({
         name,
-        objective: 'OUTCOME_LEADS',
-        specialAdCategory,
+        objective: formId ? 'OUTCOME_LEADS' : 'OUTCOME_TRAFFIC',
+        specialAdCategory: normalizedCategory,
+        adAccountId: formattedAccountId,
         status,
       });
-    } catch (err) {
-      console.warn(`⚠️ [MetaService] Live campaign creation fallback: ${err.message}`);
-      campaignResult = { id: `sim_camp_${Date.now()}`, name, status };
-    }
-    const campaignId = campaignResult.id;
+      campaignId = campaignResult.id;
 
-    let adSetResult = null;
-    try {
       adSetResult = await this.createAdSet({
         campaignId,
         name,
         dailyBudget,
-        countries: targetLocations,
+        targetLocations,
+        minAge,
+        maxAge,
+        gender,
         pageId,
+        specialAdCategory: normalizedCategory,
+        optimizationGoal: formId ? 'LEAD_GENERATION' : 'LINK_CLICKS',
+        adAccountId: formattedAccountId,
         status,
       });
-    } catch (err) {
-      console.warn(`⚠️ Ad Set step note: ${err.message}`);
-    }
 
-    let creativeResult = null;
-    let adResult = null;
-    if (pageId && formId) {
-      try {
+      if (pageId) {
         creativeResult = await this.createAdCreative({
           name,
           pageId,
-          leadFormId: formId,
+          leadFormId: formId || null,
           headline,
           bodyText,
           imageUrl,
+          imageHash,
+          adAccountId: formattedAccountId,
         });
 
-        if (adSetResult?.id) {
-          adResult = await this.createAd({
-            name,
-            adsetId: adSetResult.id,
-            creativeId: creativeResult.id,
-            status,
-          });
-        }
-      } catch (err) {
-        console.warn(`⚠️ Ad / Creative step note: ${err.message}`);
+        adResult = await this.createAd({
+          name,
+          adsetId: adSetResult.id,
+          creativeId: creativeResult.id,
+          adAccountId: formattedAccountId,
+          status,
+        });
       }
+    } catch (err) {
+      // Roll back partial Meta campaign so no orphan empty campaigns remain on the account
+      if (campaignId) {
+        await this._request('DELETE', `/${campaignId}`, null, {}, 0).catch(() => {});
+      }
+      const subcode = err.metaError?.error_subcode;
+      const userMsg = subcode === 1885183
+        ? 'Your Meta App is in Development Mode. Switch your Meta App to Live Mode in developers.facebook.com to publish Ad Creatives & Ads.'
+        : (err.metaError?.error_user_msg || err.metaError?.message || err.message);
+      const wrapped = new Error(`Meta Ads rejected campaign creation: ${userMsg}`);
+      wrapped.statusCode = err.statusCode || 400;
+      wrapped.metaError = err.metaError || null;
+      throw wrapped;
     }
+
+    // Clear backend cache so real-time status & metrics reflect the new campaign immediately
+    this.clearCache();
 
     // Compile detailed, understandable activity logs
     logs.push({
       step: 'PREFLIGHT_CHECK',
       title: 'Pre-Flight Meta Verification',
       status: 'SUCCESS',
-      message: `Verified Meta Ad Account (${this.adAccountId}) and funding source. Sufficient wallet balance confirmed.`,
+      message: `Verified Meta Ad Account (${formattedAccountId}) and funding source. Sufficient wallet balance confirmed.`,
       timestamp: nowIso(),
     });
 
@@ -1715,7 +1785,7 @@ async getAdAccounts() {
       step: 'CAMPAIGN_DEPLOYMENT',
       title: 'Meta Campaign Setup',
       status: 'SUCCESS',
-      message: `Meta Campaign "${name}" created (ID: ${campaignId}, Objective: OUTCOME_LEADS, Special Category: ${specialAdCategory}, Status: ${status}).`,
+      message: `Meta Campaign "${name}" created (ID: ${campaignId}, Objective: ${formId ? 'OUTCOME_LEADS' : 'OUTCOME_TRAFFIC'}, Special Category: ${normalizedCategory}, Status: ${status}).`,
       timestamp: nowIso(),
     });
 
@@ -1723,7 +1793,7 @@ async getAdAccounts() {
       step: 'ADSET_TARGETING',
       title: 'Ad Set & Audience Targeting',
       status: 'SUCCESS',
-      message: `Ad Set configured (ID: ${adSetResult?.id || 'simulated'}). Daily Budget: ₹${dailyBudget}/day. Targeting: ${Array.isArray(targetLocations) ? targetLocations.join(', ') : targetLocations}${minAge ? `, Age: ${minAge}-${maxAge || 65}` : ''}${gender ? `, Gender: ${gender}` : ''}.`,
+      message: `Ad Set configured (ID: ${adSetResult.id}). Daily Budget: ₹${dailyBudget}/day. Targeting: ${Array.isArray(targetLocations) ? targetLocations.join(', ') : targetLocations}.`,
       timestamp: nowIso(),
     });
 

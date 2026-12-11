@@ -99,7 +99,7 @@ const CampaignController = {
         maxAge: maxAge || null,
         gender: gender || null,
         interests: interests || null,
-        specialAdCategory: specialAdCategory || 'CREDIT',
+        specialAdCategory: specialAdCategory || 'FINANCIAL_PRODUCTS_SERVICES',
         status: status || 'ACTIVE',
       });
 
