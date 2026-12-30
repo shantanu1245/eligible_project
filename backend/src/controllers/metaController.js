@@ -100,18 +100,31 @@ async getStatus(req, res) {
       // 1. Fetch campaigns from local/Firebase database (ensures all created campaigns exist)
       const dbCampaigns = await firebaseService.getCampaigns();
 
-      // 2. Fetch live campaigns from Meta Marketing API (if connected)
+      // 2. Fetch live campaigns & adsets from Meta Marketing API (if connected)
       let liveCampaigns = null;
+      let liveAdSets = [];
       try {
-        liveCampaigns = await metaService.getCampaigns(targetAccount, { datePreset, status, forceRefresh });
+        [liveCampaigns, liveAdSets] = await Promise.all([
+          metaService.getCampaigns(targetAccount, { datePreset, status, forceRefresh }),
+          metaService.getAdSets(targetAccount, { datePreset, forceRefresh }).catch(() => []),
+        ]);
       } catch (liveErr) {
         console.warn('⚠️ [MetaController] Live Meta campaigns note:', liveErr.message);
+      }
+
+      const adSetBudgetByCampaign = new Map();
+      for (const as of (liveAdSets || [])) {
+        if (as.campaignId && as.dailyBudget != null && as.dailyBudget > 0) {
+          const prev = adSetBudgetByCampaign.get(as.campaignId) || 0;
+          adSetBudgetByCampaign.set(as.campaignId, prev + Number(as.dailyBudget));
+        }
       }
 
       // 3. Normalizer to ensure both camelCase and snake_case are present for Flutter UI
       const formatCampaign = (c) => {
         const id = c.id || c.meta_campaign_id;
-        const dailyBudget = c.dailyBudget != null ? c.dailyBudget : (c.daily_budget != null ? c.daily_budget : 1000);
+        const rawBudget = c.dailyBudget != null ? c.dailyBudget : (c.daily_budget != null ? c.daily_budget : null);
+        const dailyBudget = rawBudget != null ? Number(rawBudget) : (adSetBudgetByCampaign.get(id) ?? null);
         const leadsCount = c.leadsCount != null ? c.leadsCount : (c.leads_count != null ? c.leads_count : (c.leads || 0));
         const spend = c.spend != null ? parseFloat(c.spend) : 0;
         const effectiveStatus = (c.effective_status || c.effectiveStatus || c.status || 'ACTIVE').toUpperCase();
@@ -145,13 +158,19 @@ async getStatus(req, res) {
         if (key) mergedMap.set(key, item);
       }
 
-      // Overlay live Meta campaigns (updates live status, spend, impressions from Meta)
+      // Overlay live Meta campaigns (updates live status, spend, impressions from Meta without clobbering real DB budget with null)
       if (Array.isArray(liveCampaigns)) {
         for (const lc of liveCampaigns) {
           const item = formatCampaign(lc);
           const key = item.id;
           const existing = mergedMap.get(key) || {};
-          mergedMap.set(key, { ...existing, ...item });
+          const resolvedBudget = item.dailyBudget != null ? item.dailyBudget : (existing.dailyBudget ?? null);
+          mergedMap.set(key, {
+            ...existing,
+            ...item,
+            dailyBudget: resolvedBudget,
+            daily_budget: resolvedBudget,
+          });
         }
       }
 

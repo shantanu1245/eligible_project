@@ -144,21 +144,21 @@ const CampaignController = {
       }
 
       const campaign = await firebaseService.getCampaigns().then((list) => list.find((c) => c.id === id || c.meta_campaign_id === id));
-      if (!campaign) {
-        return res.status(404).json({ success: false, message: 'Campaign not found' });
-      }
+      const metaCampaignId = campaign?.meta_campaign_id || id;
 
       // Update on Meta Ads
-      if (campaign.meta_campaign_id) {
+      if (metaCampaignId) {
         try {
-          await metaService.updateCampaignStatus(campaign.meta_campaign_id, status);
+          await metaService.updateCampaignStatus(metaCampaignId, status);
         } catch (mErr) {
-          console.warn(`Could not update Meta campaign ${campaign.meta_campaign_id} status:`, mErr.message);
+          console.warn(`Could not update Meta campaign ${metaCampaignId} status:`, mErr.message);
         }
       }
 
-      // Update in Firebase
-      const updated = await firebaseService.updateCampaign(campaign.id, { status });
+      // Update in Firebase if stored locally
+      const updated = campaign
+        ? await firebaseService.updateCampaign(campaign.id, { status })
+        : { id, meta_campaign_id: metaCampaignId, status };
 
       res.json({
         success: true,
