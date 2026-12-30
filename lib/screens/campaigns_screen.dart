@@ -354,6 +354,677 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
     }
   }
 
+  Future<void> _openEditCampaignSheet(Map<String, dynamic> campaign) async {
+    final campId = (campaign['id'] ?? campaign['meta_campaign_id'])?.toString();
+    final matchedAdSet = _adSets.firstWhere(
+      (as) => as['campaignId']?.toString() == campId || as['id']?.toString() == campaign['meta_adset_id']?.toString(),
+      orElse: () => {},
+    );
+    final matchedAd = _ads.firstWhere(
+      (ad) => ad['campaignId']?.toString() == campId || ad['id']?.toString() == campaign['meta_ad_id']?.toString(),
+      orElse: () => {},
+    );
+    await _openMetaEditorSheet(
+      campaign: campaign,
+      adSet: matchedAdSet.isNotEmpty ? matchedAdSet : null,
+      ad: matchedAd.isNotEmpty ? matchedAd : null,
+      initialTab: 0,
+    );
+  }
+
+  Future<void> _openMetaEditorSheet({
+    Map<String, dynamic>? campaign,
+    Map<String, dynamic>? adSet,
+    Map<String, dynamic>? ad,
+    int initialTab = 0,
+  }) async {
+    // Resolve linked campaign / adset / ad when opened from any tab
+    final resolvedCampaign = campaign ??
+        _campaigns.firstWhere(
+          (c) => c['id']?.toString() == (adSet?['campaignId'] ?? ad?['campaignId'])?.toString(),
+          orElse: () => {},
+        );
+    final campId = (resolvedCampaign['id'] ?? resolvedCampaign['meta_campaign_id'])?.toString();
+
+    final resolvedAdSet = adSet ??
+        _adSets.firstWhere(
+          (as) =>
+              (ad?['adSetId'] != null && as['id']?.toString() == ad!['adSetId']?.toString()) ||
+              (campId != null && as['campaignId']?.toString() == campId),
+          orElse: () => {},
+        );
+
+    final resolvedAd = ad ??
+        _ads.firstWhere(
+          (item) =>
+              (resolvedAdSet['id'] != null && item['adSetId']?.toString() == resolvedAdSet['id']?.toString()) ||
+              (campId != null && item['campaignId']?.toString() == campId),
+          orElse: () => {},
+        );
+
+    // Campaign Controllers
+    final campNameCtrl = TextEditingController(text: (resolvedCampaign['name'] ?? '').toString());
+    String campStatus = (resolvedCampaign['effectiveStatus'] ?? resolvedCampaign['status'] ?? 'ACTIVE').toString().toUpperCase();
+    if (campStatus != 'ACTIVE' && campStatus != 'PAUSED') campStatus = 'ACTIVE';
+    String campBidStrategy = (resolvedCampaign['bidStrategy'] ?? 'LOWEST_COST_WITHOUT_CAP').toString();
+    final campSpendCapCtrl = TextEditingController(
+      text: resolvedCampaign['spendCap'] != null && num.tryParse(resolvedCampaign['spendCap'].toString()) != null
+          ? resolvedCampaign['spendCap'].toString()
+          : '',
+    );
+
+    // Ad Set Controllers
+    final adSetId = resolvedAdSet['id']?.toString();
+    final adSetNameCtrl = TextEditingController(text: (resolvedAdSet['name'] ?? '').toString());
+    String adSetStatus = (resolvedAdSet['effectiveStatus'] ?? resolvedAdSet['status'] ?? 'ACTIVE').toString().toUpperCase();
+    if (adSetStatus != 'ACTIVE' && adSetStatus != 'PAUSED') adSetStatus = 'ACTIVE';
+    String adSetBudgetType = resolvedAdSet['lifetimeBudget'] != null && (resolvedAdSet['lifetimeBudget'] as num) > 0
+        ? 'LIFETIME'
+        : 'DAILY';
+    final initialAsBudget = adSetBudgetType == 'LIFETIME'
+        ? resolvedAdSet['lifetimeBudget']
+        : (resolvedAdSet['dailyBudget'] ?? resolvedCampaign['dailyBudget'] ?? resolvedCampaign['daily_budget']);
+    final adSetBudgetCtrl = TextEditingController(
+      text: initialAsBudget != null && num.tryParse(initialAsBudget.toString()) != null && num.parse(initialAsBudget.toString()) > 0
+          ? initialAsBudget.toString()
+          : '',
+    );
+    String adSetOptGoal = (resolvedAdSet['optimizationGoal'] ?? 'LINK_CLICKS').toString();
+    const optGoals = ['LINK_CLICKS', 'LEAD_GENERATION', 'CONVERSATIONS', 'IMPRESSIONS', 'REACH'];
+    if (!optGoals.contains(adSetOptGoal)) adSetOptGoal = 'LINK_CLICKS';
+    DateTime? adSetEndDate = resolvedAdSet['endTime'] != null ? DateTime.tryParse(resolvedAdSet['endTime'].toString()) : null;
+
+    final targetingMap = (resolvedAdSet['targeting'] is Map)
+        ? Map<String, dynamic>.from(resolvedAdSet['targeting'] as Map)
+        : <String, dynamic>{};
+    final geoMap = (targetingMap['geo_locations'] is Map)
+        ? Map<String, dynamic>.from(targetingMap['geo_locations'] as Map)
+        : <String, dynamic>{};
+    final countriesCtrl = TextEditingController(
+      text: (geoMap['countries'] is List && (geoMap['countries'] as List).isNotEmpty)
+          ? (geoMap['countries'] as List).join(', ')
+          : 'IN',
+    );
+    final ageMinCtrl = TextEditingController(text: (targetingMap['age_min'] ?? 18).toString());
+    final ageMaxCtrl = TextEditingController(text: (targetingMap['age_max'] ?? 65).toString());
+    int selectedGender = 0; // 0: All, 1: Men, 2: Women
+    if (targetingMap['genders'] is List && (targetingMap['genders'] as List).length == 1) {
+      final g = (targetingMap['genders'] as List).first;
+      if (g == 1) selectedGender = 1;
+      if (g == 2) selectedGender = 2;
+    }
+
+    // Ad & Creative Controllers
+    final adId = resolvedAd['id']?.toString();
+    final creativeMap = (resolvedAd['creative'] is Map)
+        ? Map<String, dynamic>.from(resolvedAd['creative'] as Map)
+        : <String, dynamic>{};
+    final adNameCtrl = TextEditingController(text: (resolvedAd['name'] ?? '').toString());
+    String adStatus = (resolvedAd['effectiveStatus'] ?? resolvedAd['status'] ?? 'ACTIVE').toString().toUpperCase();
+    if (adStatus != 'ACTIVE' && adStatus != 'PAUSED') adStatus = 'ACTIVE';
+    final adHeadlineCtrl = TextEditingController(text: (creativeMap['title'] ?? '').toString());
+    final adBodyCtrl = TextEditingController(text: (creativeMap['body'] ?? '').toString());
+    final adLinkCtrl = TextEditingController(text: 'https://www.theligible.in');
+    String adCta = 'LEARN_MORE';
+
+    int activeTab = initialTab.clamp(0, 2);
+    String? errorMsg;
+    bool isSaving = false;
+
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            Widget statusChips(String current, ValueChanged<String> onPick) {
+              return Row(
+                children: [
+                  Expanded(
+                    child: ChoiceChip(
+                      label: const Center(child: Text('ACTIVE')),
+                      selected: current == 'ACTIVE',
+                      selectedColor: const Color(0xFFDCFCE7),
+                      onSelected: (_) => setSheetState(() => onPick('ACTIVE')),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: ChoiceChip(
+                      label: const Center(child: Text('PAUSED')),
+                      selected: current == 'PAUSED',
+                      selectedColor: const Color(0xFFFEF3C7),
+                      onSelected: (_) => setSheetState(() => onPick('PAUSED')),
+                    ),
+                  ),
+                ],
+              );
+            }
+
+            return SizedBox(
+              height: MediaQuery.of(ctx).size.height * 0.86,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(20, 14, 20, MediaQuery.of(ctx).viewInsets.bottom + 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.tune_rounded, color: Color(0xFF0668E1), size: 20),
+                        const SizedBox(width: 8),
+                        const Expanded(
+                          child: Text(
+                            'Meta Ads Manager Editor',
+                            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: isSaving ? null : () => Navigator.pop(sheetCtx),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        for (final entry in [(0, 'Campaign'), (1, 'Ad Set'), (2, 'Ad')])
+                          Expanded(
+                            child: Padding(
+                              padding: EdgeInsets.only(right: entry.$1 < 2 ? 6 : 0),
+                              child: ChoiceChip(
+                                label: Center(
+                                  child: Text(
+                                    entry.$2,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: activeTab == entry.$1 ? Colors.white : const Color(0xFF334155),
+                                    ),
+                                  ),
+                                ),
+                                selected: activeTab == entry.$1,
+                                selectedColor: const Color(0xFF0668E1),
+                                backgroundColor: const Color(0xFFF1F5F9),
+                                onSelected: (_) => setSheetState(() {
+                                  errorMsg = null;
+                                  activeTab = entry.$1;
+                                }),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const Divider(height: 20),
+                    Expanded(
+                      child: SingleChildScrollView(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (activeTab == 0) ...[
+                              if (campId == null || campId.isEmpty)
+                                const Text('No Campaign linked to edit.', style: TextStyle(color: AppTheme.textSecondary))
+                              else ...[
+                                Container(
+                                  padding: const EdgeInsets.all(10),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFF8FAFC),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(color: AppTheme.border),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.lock_outline, size: 15, color: Color(0xFF64748B)),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          'Locked by Meta: Objective (${resolvedCampaign['objective'] ?? 'OUTCOME_LEADS'}) • Special Category (CREDIT)',
+                                          style: const TextStyle(fontSize: 11.5, color: Color(0xFF475569), fontWeight: FontWeight.w600),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+                                const Text('CAMPAIGN NAME', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                TextField(
+                                  controller: campNameCtrl,
+                                  decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12)),
+                                ),
+                                const SizedBox(height: 14),
+                                const Text('STATUS', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                statusChips(campStatus, (v) => campStatus = v),
+                                const SizedBox(height: 14),
+                                const Text('BID STRATEGY', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                DropdownButtonFormField<String>(
+                                  value: campBidStrategy == 'COST_CAP' ? 'COST_CAP' : 'LOWEST_COST_WITHOUT_CAP',
+                                  isExpanded: true,
+                                  decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12)),
+                                  items: const [
+                                    DropdownMenuItem(value: 'LOWEST_COST_WITHOUT_CAP', child: Text('Highest Volume (Lowest Cost)')),
+                                    DropdownMenuItem(value: 'COST_CAP', child: Text('Cost Per Result Goal (Cost Cap)')),
+                                  ],
+                                  onChanged: (v) => setSheetState(() => campBidStrategy = v ?? 'LOWEST_COST_WITHOUT_CAP'),
+                                ),
+                                const SizedBox(height: 14),
+                                const Text('CAMPAIGN SPEND LIMIT (INR, OPTIONAL)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                TextField(
+                                  controller: campSpendCapCtrl,
+                                  keyboardType: TextInputType.number,
+                                  decoration: const InputDecoration(
+                                    prefixText: '₹ ',
+                                    hintText: 'Leave blank for no cap',
+                                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                                  ),
+                                ),
+                              ],
+                            ] else if (activeTab == 1) ...[
+                              if (adSetId == null || adSetId.isEmpty)
+                                const Text('No Ad Set found for this campaign. Switch to Ad Sets tab & refresh first.',
+                                    style: TextStyle(color: AppTheme.textSecondary))
+                              else ...[
+                                const Text('AD SET NAME', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                TextField(
+                                  controller: adSetNameCtrl,
+                                  decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12)),
+                                ),
+                                const SizedBox(height: 14),
+                                const Text('STATUS', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                statusChips(adSetStatus, (v) => adSetStatus = v),
+                                const SizedBox(height: 14),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          const Text('BUDGET TYPE', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                          const SizedBox(height: 6),
+                                          DropdownButtonFormField<String>(
+                                            value: adSetBudgetType,
+                                            isExpanded: true,
+                                            decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 12)),
+                                            items: const [
+                                              DropdownMenuItem(value: 'DAILY', child: Text('Daily Budget')),
+                                              DropdownMenuItem(value: 'LIFETIME', child: Text('Lifetime Budget')),
+                                            ],
+                                            onChanged: (v) => setSheetState(() => adSetBudgetType = v ?? 'DAILY'),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          const Text('AMOUNT (INR) *', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                          const SizedBox(height: 6),
+                                          TextField(
+                                            controller: adSetBudgetCtrl,
+                                            keyboardType: TextInputType.number,
+                                            decoration: const InputDecoration(
+                                              prefixText: '₹ ',
+                                              hintText: 'Enter amount',
+                                              contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 14),
+                                const Text('END DATE (OPTIONAL FOR DAILY, REQUIRED FOR LIFETIME)',
+                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                OutlinedButton.icon(
+                                  onPressed: () async {
+                                    final picked = await showDatePicker(
+                                      context: ctx,
+                                      initialDate: adSetEndDate ?? DateTime.now().add(const Duration(days: 7)),
+                                      firstDate: DateTime.now(),
+                                      lastDate: DateTime.now().add(const Duration(days: 365)),
+                                    );
+                                    if (picked != null) {
+                                      setSheetState(() => adSetEndDate = picked);
+                                    }
+                                  },
+                                  icon: const Icon(Icons.event_outlined, size: 16),
+                                  label: Text(
+                                    adSetEndDate != null
+                                        ? 'Ends: ${adSetEndDate!.toLocal().toString().split(' ').first}'
+                                        : 'Run continuously (No end date)',
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+                                const Text('OPTIMIZATION GOAL', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                DropdownButtonFormField<String>(
+                                  value: adSetOptGoal,
+                                  isExpanded: true,
+                                  decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12)),
+                                  items: optGoals
+                                      .map((g) => DropdownMenuItem(value: g, child: Text(g)))
+                                      .toList(),
+                                  onChanged: (v) => setSheetState(() => adSetOptGoal = v ?? 'LINK_CLICKS'),
+                                ),
+                                const SizedBox(height: 14),
+                                const Text('TARGET COUNTRIES (COMMA-SEPARATED ISO CODES)',
+                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                TextField(
+                                  controller: countriesCtrl,
+                                  decoration: const InputDecoration(
+                                    hintText: 'e.g. IN',
+                                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          const Text('AGE MIN', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                          const SizedBox(height: 6),
+                                          TextField(
+                                            controller: ageMinCtrl,
+                                            keyboardType: TextInputType.number,
+                                            decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 10)),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          const Text('AGE MAX', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                          const SizedBox(height: 6),
+                                          TextField(
+                                            controller: ageMaxCtrl,
+                                            keyboardType: TextInputType.number,
+                                            decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 10)),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          const Text('GENDER', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                          const SizedBox(height: 6),
+                                          DropdownButtonFormField<int>(
+                                            value: selectedGender,
+                                            isExpanded: true,
+                                            decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 10)),
+                                            items: const [
+                                              DropdownMenuItem(value: 0, child: Text('All')),
+                                              DropdownMenuItem(value: 1, child: Text('Men')),
+                                              DropdownMenuItem(value: 2, child: Text('Women')),
+                                            ],
+                                            onChanged: (v) => setSheetState(() => selectedGender = v ?? 0),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                const Text(
+                                  'Note: CREDIT / Financial Special Ad Category campaigns on Meta may restrict narrowing age or gender.',
+                                  style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                                ),
+                              ],
+                            ] else ...[
+                              if (adId == null || adId.isEmpty)
+                                const Text('No Ad found for this campaign yet (or Ad is still in PENDING_REVIEW).',
+                                    style: TextStyle(color: AppTheme.textSecondary))
+                              else ...[
+                                const Text('AD NAME', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                TextField(
+                                  controller: adNameCtrl,
+                                  decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12)),
+                                ),
+                                const SizedBox(height: 14),
+                                const Text('STATUS', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                statusChips(adStatus, (v) => adStatus = v),
+                                const SizedBox(height: 14),
+                                const Text('HEADLINE (CREATIVE SWAP)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                TextField(
+                                  controller: adHeadlineCtrl,
+                                  decoration: const InputDecoration(
+                                    hintText: 'Leave blank to keep existing creative',
+                                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+                                const Text('PRIMARY TEXT', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                const SizedBox(height: 6),
+                                TextField(
+                                  controller: adBodyCtrl,
+                                  maxLines: 3,
+                                  decoration: const InputDecoration(
+                                    hintText: 'Ad body copy',
+                                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          const Text('CALL TO ACTION', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                          const SizedBox(height: 6),
+                                          DropdownButtonFormField<String>(
+                                            value: adCta,
+                                            isExpanded: true,
+                                            decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 12)),
+                                            items: const [
+                                              DropdownMenuItem(value: 'LEARN_MORE', child: Text('Learn More')),
+                                              DropdownMenuItem(value: 'APPLY_NOW', child: Text('Apply Now')),
+                                              DropdownMenuItem(value: 'SIGN_UP', child: Text('Sign Up')),
+                                              DropdownMenuItem(value: 'CONTACT_US', child: Text('Contact Us')),
+                                              DropdownMenuItem(value: 'GET_QUOTE', child: Text('Get Quote')),
+                                            ],
+                                            onChanged: (v) => setSheetState(() => adCta = v ?? 'LEARN_MORE'),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          const Text('DESTINATION URL', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                                          const SizedBox(height: 6),
+                                          TextField(
+                                            controller: adLinkCtrl,
+                                            decoration: const InputDecoration(contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 12)),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (errorMsg != null) ...[
+                      const SizedBox(height: 8),
+                      Text(errorMsg!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12, fontWeight: FontWeight.w600)),
+                    ],
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 46,
+                      child: ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF0668E1),
+                          foregroundColor: Colors.white,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        onPressed: isSaving
+                            ? null
+                            : () async {
+                                setSheetState(() {
+                                  errorMsg = null;
+                                  isSaving = true;
+                                });
+                                Map<String, dynamic> res = {'success': false, 'message': 'Nothing to update'};
+
+                                if (activeTab == 0 && campId != null) {
+                                  final newName = campNameCtrl.text.trim();
+                                  if (newName.isEmpty) {
+                                    setSheetState(() {
+                                      isSaving = false;
+                                      errorMsg = 'Campaign name is required.';
+                                    });
+                                    return;
+                                  }
+                                  final cap = double.tryParse(campSpendCapCtrl.text.trim());
+                                  final initialBid = (resolvedCampaign['bidStrategy'] ?? 'LOWEST_COST_WITHOUT_CAP').toString();
+                                  res = await _backend.updateCampaign(
+                                    campId,
+                                    name: newName,
+                                    status: campStatus,
+                                    bidStrategy: campBidStrategy != initialBid ? campBidStrategy : null,
+                                    spendCap: cap != null && cap > 0 ? cap : null,
+                                  );
+                                } else if (activeTab == 1 && adSetId != null) {
+                                  final newName = adSetNameCtrl.text.trim();
+                                  final budgetVal = double.tryParse(adSetBudgetCtrl.text.trim());
+                                  if (newName.isEmpty) {
+                                    setSheetState(() {
+                                      isSaving = false;
+                                      errorMsg = 'Ad Set name is required.';
+                                    });
+                                    return;
+                                  }
+                                  if (budgetVal == null || budgetVal <= 0) {
+                                    setSheetState(() {
+                                      isSaving = false;
+                                      errorMsg = 'Please enter a valid budget amount.';
+                                    });
+                                    return;
+                                  }
+                                  if (adSetBudgetType == 'LIFETIME' && adSetEndDate == null) {
+                                    setSheetState(() {
+                                      isSaving = false;
+                                      errorMsg = 'End date is required for Lifetime Budget.';
+                                    });
+                                    return;
+                                  }
+                                  final countries = countriesCtrl.text
+                                      .split(',')
+                                      .map((e) => e.trim().toUpperCase())
+                                      .where((e) => e.isNotEmpty)
+                                      .toList();
+                                  final targeting = <String, dynamic>{
+                                    'geo_locations': {'countries': countries.isNotEmpty ? countries : ['IN']},
+                                    'age_min': int.tryParse(ageMinCtrl.text.trim()) ?? 18,
+                                    'age_max': int.tryParse(ageMaxCtrl.text.trim()) ?? 65,
+                                    if (selectedGender != 0) 'genders': [selectedGender],
+                                  };
+                                  res = await _backend.updateMetaAdSet(
+                                    adSetId,
+                                    name: newName,
+                                    status: adSetStatus,
+                                    dailyBudget: adSetBudgetType == 'DAILY' ? budgetVal : null,
+                                    lifetimeBudget: adSetBudgetType == 'LIFETIME' ? budgetVal : null,
+                                    endTime: adSetEndDate?.toUtc().toIso8601String(),
+                                    optimizationGoal: adSetOptGoal,
+                                    targeting: targeting,
+                                  );
+                                } else if (activeTab == 2 && adId != null) {
+                                  final newName = adNameCtrl.text.trim();
+                                  if (newName.isEmpty) {
+                                    setSheetState(() {
+                                      isSaving = false;
+                                      errorMsg = 'Ad name is required.';
+                                    });
+                                    return;
+                                  }
+                                  res = await _backend.updateMetaAd(
+                                    adId,
+                                    name: newName,
+                                    status: adStatus,
+                                    adAccountId: _selectedAdAccountId,
+                                    headline: adHeadlineCtrl.text.trim().isNotEmpty ? adHeadlineCtrl.text.trim() : null,
+                                    bodyText: adBodyCtrl.text.trim().isNotEmpty ? adBodyCtrl.text.trim() : null,
+                                    linkUrl: adLinkCtrl.text.trim().isNotEmpty ? adLinkCtrl.text.trim() : null,
+                                    callToAction: adCta,
+                                  );
+                                }
+
+                                if (!sheetCtx.mounted) return;
+                                if (res['success'] == true) {
+                                  Navigator.pop(sheetCtx);
+                                  if (mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text('Meta changes saved! Refreshing live data...'),
+                                        backgroundColor: Color(0xFF16A34A),
+                                      ),
+                                    );
+                                    _loadAllData(forceRefresh: true);
+                                  }
+                                } else {
+                                  setSheetState(() {
+                                    isSaving = false;
+                                    errorMsg = res['message']?.toString() ?? 'Update failed';
+                                  });
+                                }
+                              },
+                        child: isSaving
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                              )
+                            : Text(
+                                activeTab == 0
+                                    ? 'Save Campaign'
+                                    : activeTab == 1
+                                        ? 'Save Ad Set'
+                                        : 'Save Ad & Creative',
+                                style: const TextStyle(fontWeight: FontWeight.w800),
+                              ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final screenWidth = MediaQuery.of(context).size.width;
@@ -1202,6 +1873,7 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
               return _CampaignCard(
                 campaign: camp,
                 onToggleStatus: () => _toggleStatus(camp),
+                onEdit: () => _openEditCampaignSheet(camp),
                 onFilterAdSets: () {
                   setState(() {
                     _selectedCampaignFilterId = camp['id'];
@@ -1291,6 +1963,21 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
                 Expanded(child: _MetricPill(label: 'Reach', value: '${as['reach'] ?? 0}')),
                 Expanded(child: _MetricPill(label: 'Clicks', value: '${as['clicks'] ?? 0}')),
               ],
+            ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: () => _openMetaEditorSheet(adSet: as, initialTab: 1),
+                icon: const Icon(Icons.edit_outlined, size: 15, color: Color(0xFF0668E1)),
+                label: const Text('Edit Ad Set', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF0668E1))),
+                style: OutlinedButton.styleFrom(
+                  backgroundColor: const Color(0xFFEFF6FF),
+                  side: const BorderSide(color: Color(0xFF93C5FD)),
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+              ),
             ),
           ],
         ),
@@ -1410,6 +2097,21 @@ class _CampaignsScreenState extends State<CampaignsScreen> with SingleTickerProv
                 Expanded(child: _MetricPill(label: 'Spend', value: '₹${ad['spend'] ?? 0}')),
                 Expanded(child: _MetricPill(label: 'Leads', value: '${ad['leadsCount'] ?? 0}')),
               ],
+            ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: () => _openMetaEditorSheet(ad: ad, initialTab: 2),
+                icon: const Icon(Icons.edit_outlined, size: 15, color: Color(0xFF0668E1)),
+                label: const Text('Edit Ad & Creative', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF0668E1))),
+                style: OutlinedButton.styleFrom(
+                  backgroundColor: const Color(0xFFEFF6FF),
+                  side: const BorderSide(color: Color(0xFF93C5FD)),
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+              ),
             ),
           ],
         ),
@@ -1578,11 +2280,13 @@ class _MetricPill extends StatelessWidget {
 class _CampaignCard extends StatelessWidget {
   final Map<String, dynamic> campaign;
   final VoidCallback onToggleStatus;
+  final VoidCallback? onEdit;
   final VoidCallback? onFilterAdSets;
 
   const _CampaignCard({
     required this.campaign,
     required this.onToggleStatus,
+    this.onEdit,
     this.onFilterAdSets,
   });
 
@@ -1700,6 +2404,66 @@ class _CampaignCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 10),
+          if (canToggle) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: onToggleStatus,
+                    icon: Icon(
+                      status == 'ACTIVE' ? Icons.pause_circle_outline_rounded : Icons.play_circle_outline_rounded,
+                      size: 16,
+                      color: status == 'ACTIVE' ? const Color(0xFFB45309) : const Color(0xFF15803D),
+                    ),
+                    label: Text(
+                      status == 'ACTIVE' ? 'Pause' : 'Activate',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: status == 'ACTIVE' ? const Color(0xFFB45309) : const Color(0xFF15803D),
+                      ),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      backgroundColor: status == 'ACTIVE' ? const Color(0xFFFFFBEB) : const Color(0xFFF0FDF4),
+                      side: BorderSide(
+                        color: status == 'ACTIVE' ? const Color(0xFFF59E0B) : const Color(0xFF22C55E),
+                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    ),
+                  ),
+                ),
+                if (onEdit != null) ...[
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: onEdit,
+                      icon: const Icon(
+                        Icons.edit_outlined,
+                        size: 16,
+                        color: Color(0xFF0668E1),
+                      ),
+                      label: const Text(
+                        'Edit',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF0668E1),
+                        ),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        backgroundColor: const Color(0xFFEFF6FF),
+                        side: const BorderSide(color: Color(0xFF93C5FD)),
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 10),
+          ],
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(

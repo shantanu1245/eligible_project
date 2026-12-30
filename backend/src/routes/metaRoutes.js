@@ -22,7 +22,9 @@ router.post('/upload-image', metaController.uploadImage);
 router.get('/accounts', metaController.getAccounts);
 router.get('/campaigns', metaController.getCampaigns);
 router.get('/adsets', metaController.getAdSets);
+router.patch('/adsets/:id', metaController.updateAdSet);
 router.get('/ads', metaController.getAds);
+router.patch('/ads/:id', metaController.updateAd);
 
 // Performance Insights & Reporting
 router.get('/insights', metaController.getInsights);

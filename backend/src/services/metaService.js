@@ -1926,6 +1926,153 @@ async getAdAccounts() {
     this.clearCache();
     return res;
   }
+
+  /**
+   * Update Campaign name, status, bidStrategy, spendCap, and/or daily budget on Meta Ads
+   */
+  async updateCampaignDetails(campaignId, { name, dailyBudget, status, adSetId, bidStrategy, spendCap } = {}) {
+    if (!this.isConfigured()) {
+      return { id: campaignId, name, dailyBudget, status, bidStrategy, spendCap, mock: true };
+    }
+
+    const campaignPayload = {};
+    if (name && name.trim()) campaignPayload.name = name.trim();
+    if (status && ['ACTIVE', 'PAUSED'].includes(status)) campaignPayload.status = status;
+    if (bidStrategy && bidStrategy.trim()) campaignPayload.bid_strategy = bidStrategy.trim();
+    if (spendCap != null && Number(spendCap) > 0) campaignPayload.spend_cap = Math.round(Number(spendCap) * 100);
+
+    if (Object.keys(campaignPayload).length > 0) {
+      await this._request('POST', `/${campaignId}`, campaignPayload);
+    }
+
+    if (dailyBudget != null && Number(dailyBudget) > 0) {
+      const budgetInPaise = Math.round(Number(dailyBudget) * 100);
+      let targetAdSetId = adSetId || null;
+
+      if (!targetAdSetId) {
+        try {
+          const adSetsRes = await this._request('GET', `/${campaignId}/adsets`, null, {
+            fields: 'id,daily_budget',
+            limit: 5,
+          }, 1, { forceRefresh: true });
+          const firstAdSet = Array.isArray(adSetsRes?.data) && adSetsRes.data.length > 0
+            ? adSetsRes.data[0]
+            : null;
+          if (firstAdSet?.id) {
+            targetAdSetId = firstAdSet.id;
+          }
+        } catch (err) {
+          console.warn(`⚠️ [MetaService] Could not look up adsets for ${campaignId}:`, err.message);
+        }
+      }
+
+      if (targetAdSetId) {
+        await this._request('POST', `/${targetAdSetId}`, { daily_budget: budgetInPaise });
+      } else {
+        await this._request('POST', `/${campaignId}`, { daily_budget: budgetInPaise });
+      }
+    }
+
+    this.clearCache();
+    return { id: campaignId, name, dailyBudget, status, bidStrategy, spendCap };
+  }
+
+  /**
+   * Update Ad Set (name, status, daily/lifetime budget, endTime, optimizationGoal, targeting)
+   */
+  async updateAdSet(adSetId, { name, status, dailyBudget, lifetimeBudget, endTime, optimizationGoal, targeting } = {}) {
+    if (!this.isConfigured()) {
+      return { id: adSetId, name, status, dailyBudget, lifetimeBudget, mock: true };
+    }
+
+    const payload = {};
+    if (name && name.trim()) payload.name = name.trim();
+    if (status && ['ACTIVE', 'PAUSED'].includes(status)) payload.status = status;
+    if (dailyBudget != null && Number(dailyBudget) > 0) {
+      payload.daily_budget = Math.round(Number(dailyBudget) * 100);
+    } else if (lifetimeBudget != null && Number(lifetimeBudget) > 0) {
+      payload.lifetime_budget = Math.round(Number(lifetimeBudget) * 100);
+    }
+    if (endTime) payload.end_time = endTime;
+    if (optimizationGoal && optimizationGoal.trim()) payload.optimization_goal = optimizationGoal.trim();
+    if (targeting && typeof targeting === 'object') payload.targeting = targeting;
+
+    const res = await this._request('POST', `/${adSetId}`, payload);
+    this.clearCache();
+    return { id: adSetId, ...payload, metaResponse: res };
+  }
+
+  /**
+   * Update Ad (name, status, and optionally create & swap a new AdCreative)
+   */
+  async updateAdWithCreative(adId, {
+    name,
+    status,
+    adAccountId,
+    pageId,
+    headline,
+    bodyText,
+    linkUrl,
+    callToAction,
+    imageHash,
+    imageUrl,
+  } = {}) {
+    if (!this.isConfigured()) {
+      return { id: adId, name, status, headline, bodyText, mock: true };
+    }
+
+    const adPayload = {};
+    if (name && name.trim()) adPayload.name = name.trim();
+    if (status && ['ACTIVE', 'PAUSED'].includes(status)) adPayload.status = status;
+
+    const hasCreativeEdit = Boolean(
+      (headline && headline.trim()) ||
+      (bodyText && bodyText.trim()) ||
+      (linkUrl && linkUrl.trim()) ||
+      (imageHash && imageHash.trim()) ||
+      (imageUrl && imageUrl.trim())
+    );
+
+    if (hasCreativeEdit) {
+      const targetAccount = (adAccountId || this.adAccountId || '').trim();
+      const formattedAccount = targetAccount.startsWith('act_') ? targetAccount : `act_${targetAccount}`;
+      const targetPage = (pageId || this.pageId || '').trim();
+
+      if (!targetPage) {
+        throw new Error('Meta Page ID is required to create an updated Ad Creative');
+      }
+
+      const linkData = {
+        link: (linkUrl && linkUrl.trim()) || 'https://www.theligible.in',
+        message: (bodyText && bodyText.trim()) || 'Check your loan eligibility in 60 seconds.',
+        name: (headline && headline.trim()) || 'Eligible Loan Offer',
+        call_to_action: {
+          type: (callToAction && callToAction.trim()) || 'LEARN_MORE',
+        },
+      };
+      if (imageHash && imageHash.trim()) {
+        linkData.image_hash = imageHash.trim();
+      } else if (imageUrl && imageUrl.trim()) {
+        linkData.picture = imageUrl.trim();
+      }
+
+      const creativeRes = await this._request('POST', `/${formattedAccount}/adcreatives`, {
+        name: `${(name && name.trim()) || 'Ad'} Creative ${Date.now()}`,
+        object_story_spec: {
+          page_id: targetPage,
+          link_data: linkData,
+        },
+      });
+
+      if (creativeRes?.id) {
+        adPayload.creative = { creative_id: creativeRes.id };
+      }
+    }
+
+    const res = await this._request('POST', `/${adId}`, adPayload);
+    this.clearCache();
+    return { id: adId, ...adPayload, metaResponse: res };
+  }
 }
 
 module.exports = new MetaService();

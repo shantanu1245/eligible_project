@@ -140,8 +140,22 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Step 1 -> Step 2
+      // Empty budget should block advancing to Step 2
       expect(find.text('Continue to Step 2'), findsOneWidget);
+      await tester.tap(find.text('Continue to Step 2'));
+      await tester.pumpAndSettle();
+      expect(find.text('Please enter a valid daily budget'), findsOneWidget);
+      // Wait for SnackBar to dismiss so bottom CTA is unobstructed
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      // Select a budget chip so Step 1 can proceed
+      await tester.ensureVisible(find.text('₹500/day'));
+      await tester.tap(find.text('₹500/day'));
+      await tester.pumpAndSettle();
+
+      // Step 1 -> Step 2
+      await tester.ensureVisible(find.text('Continue to Step 2'));
       await tester.tap(find.text('Continue to Step 2'));
       await tester.pumpAndSettle();
 

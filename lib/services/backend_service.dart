@@ -291,13 +291,161 @@ class BackendService {
       final res = await http
           .patch(
             Uri.parse('$_baseUrl/campaigns/$campaignId/status'),
-            headers: {'Content-Type': 'application/json'},
+            headers: {
+              'Content-Type': 'application/json',
+              'x-user-role': AuthService.instance.currentUser?.role.name ?? 'salesExecutive',
+            },
             body: jsonEncode({'status': status}),
           )
           .timeout(const Duration(seconds: 6));
       return res.statusCode == 200;
     } catch (_) {
       return false;
+    }
+  }
+
+  /// Edit Campaign Name, Daily Budget, Status, Bid Strategy, and/or Spend Cap
+  Future<Map<String, dynamic>> updateCampaign(
+    String campaignId, {
+    String? name,
+    double? dailyBudget,
+    String? status,
+    String? adSetId,
+    String? bidStrategy,
+    double? spendCap,
+  }) async {
+    try {
+      final body = <String, dynamic>{};
+      if (name != null) body['name'] = name;
+      if (dailyBudget != null) body['dailyBudget'] = dailyBudget;
+      if (status != null) body['status'] = status;
+      if (adSetId != null) body['adSetId'] = adSetId;
+      if (bidStrategy != null) body['bidStrategy'] = bidStrategy;
+      if (spendCap != null) body['spendCap'] = spendCap;
+
+      final res = await http
+          .patch(
+            Uri.parse('$_baseUrl/campaigns/$campaignId'),
+            headers: {
+              'Content-Type': 'application/json',
+              'x-user-role': AuthService.instance.currentUser?.role.name ?? 'salesExecutive',
+            },
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 12));
+
+      final data = jsonDecode(res.body);
+      if (res.statusCode == 200 && data is Map<String, dynamic>) {
+        clearMetaCache();
+        return data;
+      }
+      return {
+        'success': false,
+        'message': (data is Map ? data['message'] : null) ?? 'Failed to update campaign',
+      };
+    } catch (e) {
+      debugPrint('[BackendService] updateCampaign error: $e');
+      return {'success': false, 'message': e.toString()};
+    }
+  }
+
+  /// Edit Meta Ad Set (name, status, budget, schedule, optimizationGoal, targeting)
+  Future<Map<String, dynamic>> updateMetaAdSet(
+    String adSetId, {
+    String? name,
+    String? status,
+    double? dailyBudget,
+    double? lifetimeBudget,
+    String? endTime,
+    String? optimizationGoal,
+    Map<String, dynamic>? targeting,
+  }) async {
+    try {
+      final body = <String, dynamic>{};
+      if (name != null) body['name'] = name;
+      if (status != null) body['status'] = status;
+      if (dailyBudget != null) body['dailyBudget'] = dailyBudget;
+      if (lifetimeBudget != null) body['lifetimeBudget'] = lifetimeBudget;
+      if (endTime != null) body['endTime'] = endTime;
+      if (optimizationGoal != null) body['optimizationGoal'] = optimizationGoal;
+      if (targeting != null) body['targeting'] = targeting;
+
+      final res = await http
+          .patch(
+            Uri.parse('$_baseUrl/meta/adsets/$adSetId'),
+            headers: {
+              'Content-Type': 'application/json',
+              'x-user-role': AuthService.instance.currentUser?.role.name ?? 'salesExecutive',
+            },
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 15));
+
+      final data = jsonDecode(res.body);
+      if (res.statusCode == 200 && data is Map<String, dynamic>) {
+        clearMetaCache();
+        return data;
+      }
+      return {
+        'success': false,
+        'message': (data is Map ? data['message'] : null) ?? 'Failed to update ad set',
+      };
+    } catch (e) {
+      debugPrint('[BackendService] updateMetaAdSet error: $e');
+      return {'success': false, 'message': e.toString()};
+    }
+  }
+
+  /// Edit Meta Ad (name, status, and/or create & swap AdCreative)
+  Future<Map<String, dynamic>> updateMetaAd(
+    String adId, {
+    String? name,
+    String? status,
+    String? adAccountId,
+    String? pageId,
+    String? headline,
+    String? bodyText,
+    String? linkUrl,
+    String? callToAction,
+    String? imageHash,
+    String? imageUrl,
+  }) async {
+    try {
+      final body = <String, dynamic>{};
+      if (name != null) body['name'] = name;
+      if (status != null) body['status'] = status;
+      if (adAccountId != null) body['adAccountId'] = adAccountId;
+      if (pageId != null) body['pageId'] = pageId;
+      if (headline != null) body['headline'] = headline;
+      if (bodyText != null) body['bodyText'] = bodyText;
+      if (linkUrl != null) body['linkUrl'] = linkUrl;
+      if (callToAction != null) body['callToAction'] = callToAction;
+      if (imageHash != null) body['imageHash'] = imageHash;
+      if (imageUrl != null) body['imageUrl'] = imageUrl;
+
+      final res = await http
+          .patch(
+            Uri.parse('$_baseUrl/meta/ads/$adId'),
+            headers: {
+              'Content-Type': 'application/json',
+              'x-user-role': AuthService.instance.currentUser?.role.name ?? 'salesExecutive',
+            },
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 18));
+
+      final data = jsonDecode(res.body);
+      if (res.statusCode == 200 && data is Map<String, dynamic>) {
+        clearMetaCache();
+        return data;
+      }
+      return {
+        'success': false,
+        'message': (data is Map ? data['message'] : null) ?? 'Failed to update ad',
+      };
+    } catch (e) {
+      debugPrint('[BackendService] updateMetaAd error: $e');
+      return {'success': false, 'message': e.toString()};
     }
   }
 

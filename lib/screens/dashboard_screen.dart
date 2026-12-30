@@ -45,6 +45,36 @@ class _DashboardScreenState extends State<DashboardScreen> {
   List<Map<String, dynamic>> _dashboardCampaigns = [];
   bool _isLoadingCampaigns = false;
 
+  Future<void> _toggleDashboardCampaignStatus(Map<String, dynamic> camp) async {
+    final currentStatus = (camp['effectiveStatus'] ?? camp['status'] ?? 'ACTIVE').toString().toUpperCase();
+    final newStatus = currentStatus == 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
+    final id = (camp['id'] ?? camp['meta_campaign_id'])?.toString();
+    if (id == null || id.isEmpty) return;
+
+    setState(() {
+      camp['status'] = newStatus;
+      camp['effectiveStatus'] = newStatus;
+    });
+
+    final ok = await BackendService().toggleCampaignStatus(id, newStatus);
+    if (!mounted) return;
+    if (!ok) {
+      setState(() {
+        camp['status'] = currentStatus;
+        camp['effectiveStatus'] = currentStatus;
+      });
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(ok
+            ? 'Campaign ${camp['name']} set to $newStatus'
+            : 'Failed to update campaign status'),
+        backgroundColor: ok ? const Color(0xFF0F172A) : const Color(0xFFDC2626),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
   Future<void> _fetchDashboardCampaigns() async {
     if (!widget.user.isAdmin) return;
     try {
@@ -1860,9 +1890,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
               final name = camp['name']?.toString() ?? 'Loan Campaign';
               final status = (camp['effectiveStatus'] ?? camp['status'] ?? 'ACTIVE').toString().toUpperCase();
               final isActive = status == 'ACTIVE';
-              final budget = (camp['dailyBudget'] ?? camp['daily_budget']) != null
-                  ? '₹${camp['dailyBudget'] ?? camp['daily_budget']}/day'
-                  : '₹1,500/day';
+              final rawBudget = camp['dailyBudget'] ?? camp['daily_budget'];
+              final parsedBudget = rawBudget != null ? num.tryParse(rawBudget.toString()) : null;
+              final budget = (parsedBudget != null && parsedBudget > 0)
+                  ? '₹$rawBudget/day'
+                  : 'Budget not set';
               final platform = camp['platform']?.toString() ?? 'Facebook & Instagram';
               final leads = camp['leadsCount'] ?? camp['leads_count'] ?? camp['leads'] ?? 0;
               final spend = (camp['spend'] as num?)?.toDouble() ?? 0;
@@ -1927,6 +1959,41 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           ],
                         ),
                       ),
+                      const SizedBox(width: 8),
+                      if (status == 'ACTIVE' || status == 'PAUSED')
+                        InkWell(
+                          onTap: () => _toggleDashboardCampaignStatus(camp),
+                          borderRadius: BorderRadius.circular(8),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                            decoration: BoxDecoration(
+                              color: isActive ? const Color(0xFFFEF3C7) : const Color(0xFFDCFCE7),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: isActive ? const Color(0xFFF59E0B) : const Color(0xFF22C55E),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  isActive ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                                  size: 14,
+                                  color: isActive ? const Color(0xFFB45309) : const Color(0xFF15803D),
+                                ),
+                                const SizedBox(width: 3),
+                                Text(
+                                  isActive ? 'Pause' : 'Activate',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: isActive ? const Color(0xFFB45309) : const Color(0xFF15803D),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                       const SizedBox(width: 8),
                       Column(
                         crossAxisAlignment: CrossAxisAlignment.end,

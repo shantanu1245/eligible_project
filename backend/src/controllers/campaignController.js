@@ -169,6 +169,83 @@ const CampaignController = {
       res.status(500).json({ success: false, error: err.message });
     }
   },
+
+  /**
+   * PATCH /api/campaigns/:id
+   * Edit campaign name, daily budget, and/or status on Meta Ads & Firebase
+   */
+  async updateCampaign(req, res) {
+    try {
+      const userRole = (req.headers['x-user-role'] || req.body?.userRole || '').toLowerCase();
+      if (userRole.includes('executive') || userRole.includes('agent') || userRole.includes('sales')) {
+        return res.status(403).json({
+          success: false,
+          code: 'FORBIDDEN',
+          message: 'Access Denied: Editing campaigns is restricted to system administrators.',
+        });
+      }
+
+      const { id } = req.params;
+      const { name, dailyBudget, status, adSetId, bidStrategy, spendCap } = req.body || {};
+
+      if (name !== undefined && (!name || !String(name).trim())) {
+        return res.status(400).json({ success: false, message: 'Campaign name cannot be empty' });
+      }
+      if (dailyBudget !== undefined && (isNaN(Number(dailyBudget)) || Number(dailyBudget) <= 0)) {
+        return res.status(400).json({ success: false, message: 'Daily budget must be greater than 0' });
+      }
+      if (status !== undefined && !['ACTIVE', 'PAUSED'].includes(String(status).toUpperCase())) {
+        return res.status(400).json({ success: false, message: "Status must be 'ACTIVE' or 'PAUSED'" });
+      }
+
+      const cleanName = name !== undefined ? String(name).trim() : undefined;
+      const cleanBudget = dailyBudget !== undefined ? Number(dailyBudget) : undefined;
+      const cleanStatus = status !== undefined ? String(status).toUpperCase() : undefined;
+      const cleanSpendCap = spendCap !== undefined && Number(spendCap) > 0 ? Number(spendCap) : undefined;
+
+      const campaign = await firebaseService.getCampaigns().then((list) =>
+        list.find((c) => c.id === id || c.meta_campaign_id === id)
+      );
+      const metaCampaignId = campaign?.meta_campaign_id || id;
+      const resolvedAdSetId = adSetId || campaign?.meta_adset_id || null;
+
+      await metaService.updateCampaignDetails(metaCampaignId, {
+        name: cleanName,
+        dailyBudget: cleanBudget,
+        status: cleanStatus,
+        adSetId: resolvedAdSetId,
+        bidStrategy,
+        spendCap: cleanSpendCap,
+      });
+
+      const dbUpdates = {};
+      if (cleanName !== undefined) dbUpdates.name = cleanName;
+      if (cleanBudget !== undefined) {
+        dbUpdates.dailyBudget = cleanBudget;
+        dbUpdates.daily_budget = cleanBudget;
+      }
+      if (cleanStatus !== undefined) {
+        dbUpdates.status = cleanStatus;
+        dbUpdates.effectiveStatus = cleanStatus;
+      }
+
+      const updated = campaign
+        ? await firebaseService.updateCampaign(campaign.id, dbUpdates)
+        : { id, meta_campaign_id: metaCampaignId, ...dbUpdates };
+
+      res.json({
+        success: true,
+        message: 'Campaign updated successfully',
+        data: updated,
+      });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({
+        success: false,
+        message: err.message || 'Failed to update campaign',
+        error: err.message,
+      });
+    }
+  },
 };
 
 module.exports = CampaignController;

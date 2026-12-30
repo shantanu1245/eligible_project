@@ -573,6 +573,99 @@ async getStatus(req, res) {
       res.status(500).json({ success: false, error: err.message });
     }
   },
+
+  /**
+   * PATCH /api/meta/adsets/:id
+   * Edit Ad Set name, status, budget, schedule, optimization goal, and targeting
+   */
+  async updateAdSet(req, res) {
+    try {
+      const userRole = (req.headers['x-user-role'] || req.body?.userRole || '').toLowerCase();
+      if (userRole.includes('executive') || userRole.includes('agent') || userRole.includes('sales')) {
+        return res.status(403).json({
+          success: false,
+          code: 'FORBIDDEN',
+          message: 'Access Denied: Editing ad sets is restricted to administrators.',
+        });
+      }
+
+      const { id } = req.params;
+      const { name, status, dailyBudget, lifetimeBudget, endTime, optimizationGoal, targeting } = req.body || {};
+
+      if (dailyBudget !== undefined && (isNaN(Number(dailyBudget)) || Number(dailyBudget) <= 0)) {
+        return res.status(400).json({ success: false, message: 'Daily budget must be greater than 0' });
+      }
+      if (lifetimeBudget !== undefined && (isNaN(Number(lifetimeBudget)) || Number(lifetimeBudget) <= 0)) {
+        return res.status(400).json({ success: false, message: 'Lifetime budget must be greater than 0' });
+      }
+      if (status !== undefined && !['ACTIVE', 'PAUSED'].includes(String(status).toUpperCase())) {
+        return res.status(400).json({ success: false, message: "Status must be 'ACTIVE' or 'PAUSED'" });
+      }
+
+      const result = await metaService.updateAdSet(id, {
+        name,
+        status: status ? String(status).toUpperCase() : undefined,
+        dailyBudget: dailyBudget !== undefined ? Number(dailyBudget) : undefined,
+        lifetimeBudget: lifetimeBudget !== undefined ? Number(lifetimeBudget) : undefined,
+        endTime,
+        optimizationGoal,
+        targeting,
+      });
+
+      res.json({ success: true, message: 'Ad Set updated successfully', data: result });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({
+        success: false,
+        message: err.message || 'Failed to update ad set',
+        error: err.message,
+      });
+    }
+  },
+
+  /**
+   * PATCH /api/meta/ads/:id
+   * Edit Ad name, status, and/or swap AdCreative (headline, bodyText, linkUrl, callToAction, image)
+   */
+  async updateAd(req, res) {
+    try {
+      const userRole = (req.headers['x-user-role'] || req.body?.userRole || '').toLowerCase();
+      if (userRole.includes('executive') || userRole.includes('agent') || userRole.includes('sales')) {
+        return res.status(403).json({
+          success: false,
+          code: 'FORBIDDEN',
+          message: 'Access Denied: Editing ads is restricted to administrators.',
+        });
+      }
+
+      const { id } = req.params;
+      const { name, status, adAccountId, pageId, headline, bodyText, linkUrl, callToAction, imageHash, imageUrl } = req.body || {};
+
+      if (status !== undefined && !['ACTIVE', 'PAUSED'].includes(String(status).toUpperCase())) {
+        return res.status(400).json({ success: false, message: "Status must be 'ACTIVE' or 'PAUSED'" });
+      }
+
+      const result = await metaService.updateAdWithCreative(id, {
+        name,
+        status: status ? String(status).toUpperCase() : undefined,
+        adAccountId,
+        pageId,
+        headline,
+        bodyText,
+        linkUrl,
+        callToAction,
+        imageHash,
+        imageUrl,
+      });
+
+      res.json({ success: true, message: 'Ad updated successfully', data: result });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({
+        success: false,
+        message: err.message || 'Failed to update ad',
+        error: err.message,
+      });
+    }
+  },
 };
 
 module.exports = MetaController;

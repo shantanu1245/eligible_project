@@ -6,5 +6,6 @@ const campaignController = require('../controllers/campaignController');
 router.get('/', campaignController.getCampaigns);
 router.post('/', campaignController.createCampaign);
 router.patch('/:id/status', campaignController.toggleCampaignStatus);
+router.patch('/:id', campaignController.updateCampaign);
 
 module.exports = router;

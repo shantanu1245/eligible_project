@@ -87,7 +87,8 @@ class _CreateMetaCampaignScreenState extends State<CreateMetaCampaignScreen> {
   String _selectedObjective = 'OUTCOME_LEADS'; // Leads, Engagement, Traffic, Awareness, Sales
   String _specialAdCategory = 'CREDIT'; // CREDIT, HOUSING, EMPLOYMENT, NONE
   String _budgetType = 'DAILY'; // DAILY, LIFETIME
-  final _budgetController = TextEditingController(text: '1500');
+  final _budgetController = TextEditingController();
+  String? _budgetError;
   String _bidStrategy = 'LOWEST_COST_WITHOUT_CAP'; // Highest volume
   bool _isCboEnabled = true; // Advantage Campaign Budget
 
@@ -452,6 +453,22 @@ class _CreateMetaCampaignScreenState extends State<CreateMetaCampaignScreen> {
   }
 
   void _goToStep(int index) {
+    if (index > _currentStep && _currentStep == 0) {
+      final budget = double.tryParse(_budgetController.text.trim());
+      if (budget == null || budget <= 0) {
+        setState(() {
+          _budgetError = 'Please enter a valid daily budget';
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Daily budget is required before continuing.'),
+            backgroundColor: Color(0xFFDC2626),
+          ),
+        );
+        return;
+      }
+      setState(() => _budgetError = null);
+    }
     setState(() => _currentStep = index);
     if (index == 3) {
       _saveDraftAutomatically();
@@ -609,7 +626,7 @@ class _CreateMetaCampaignScreenState extends State<CreateMetaCampaignScreen> {
   }
 
   Widget _buildWalletBalanceCard() {
-    final budget = double.tryParse(_budgetController.text.trim()) ?? 1500.0;
+    final budget = double.tryParse(_budgetController.text.trim()) ?? 0.0;
     final isSufficient = !_isPrepaid || _metaBalance >= budget;
 
     return Container(
@@ -804,12 +821,14 @@ class _CreateMetaCampaignScreenState extends State<CreateMetaCampaignScreen> {
   }
 
   int get _estimatedDailyReach {
-    final budget = double.tryParse(_budgetController.text) ?? 1000.0;
+    final budget = double.tryParse(_budgetController.text.trim()) ?? 0.0;
+    if (budget <= 0) return 0;
     return (budget * 22).toInt().clamp(2500, 120000);
   }
 
   int get _estimatedDailyLeads {
-    final budget = double.tryParse(_budgetController.text) ?? 1000.0;
+    final budget = double.tryParse(_budgetController.text.trim()) ?? 0.0;
+    if (budget <= 0) return 0;
     return (budget / 65).toInt().clamp(5, 150);
   }
 
@@ -817,7 +836,20 @@ class _CreateMetaCampaignScreenState extends State<CreateMetaCampaignScreen> {
   // PUBLISH ACTION
   // ---------------------------------------------------------------------------
   Future<void> _publishCampaign() async {
-    final budget = double.tryParse(_budgetController.text.trim()) ?? 1500.0;
+    final budget = double.tryParse(_budgetController.text.trim());
+    if (budget == null || budget <= 0) {
+      setState(() {
+        _currentStep = 0;
+        _budgetError = 'Please enter a valid daily budget';
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please enter a valid daily budget before publishing.'),
+          backgroundColor: Color(0xFFDC2626),
+        ),
+      );
+      return;
+    }
 
     // Refresh live balance if current state is 0 or less than budget
     if (_isPrepaid && _metaBalance < budget) {
@@ -1580,16 +1612,18 @@ class _CreateMetaCampaignScreenState extends State<CreateMetaCampaignScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('AMOUNT (INR)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
+                      const Text('AMOUNT (INR) *', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B))),
                       const SizedBox(height: 6),
                       TextField(
                         controller: _budgetController,
                         keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           prefixText: '₹ ',
-                          contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                          hintText: 'Enter budget',
+                          errorText: _budgetError,
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
                         ),
-                        onChanged: (_) => setState(() {}),
+                        onChanged: (_) => setState(() => _budgetError = null),
                       ),
                     ],
                   ),
