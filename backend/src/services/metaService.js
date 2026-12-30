@@ -1279,6 +1279,48 @@ async getAdAccounts() {
   }
 
   /**
+   * Parses and verifies a Meta `signed_request` payload (used by Data Deletion Callback).
+   * @param {string} signedRequest
+   * @returns {object} Decoded payload containing `user_id`
+   */
+  parseSignedRequest(signedRequest) {
+    if (!signedRequest || typeof signedRequest !== 'string' || !signedRequest.includes('.')) {
+      throw new Error('Invalid or missing signed_request');
+    }
+
+    const secret = this.appSecret || config.meta.appSecret;
+    if (!secret) {
+      throw new Error('META_APP_SECRET is not configured on server');
+    }
+
+    const [encodedSig, payload] = signedRequest.split('.', 2);
+    const decodeBase64Url = (str) => {
+      const normalized = str.replace(/-/g, '+').replace(/_/g, '/');
+      const pad = normalized.length % 4;
+      const padded = pad ? normalized + '='.repeat(4 - pad) : normalized;
+      return Buffer.from(padded, 'base64');
+    };
+
+    const sig = decodeBase64Url(encodedSig);
+    const data = JSON.parse(decodeBase64Url(payload).toString('utf8'));
+
+    if (!data || typeof data.algorithm !== 'string' || data.algorithm.toUpperCase() !== 'HMAC-SHA256') {
+      throw new Error(`Unsupported signed_request algorithm: ${data?.algorithm}`);
+    }
+
+    const expectedSig = crypto
+      .createHmac('sha256', secret)
+      .update(payload)
+      .digest();
+
+    if (sig.length !== expectedSig.length || !crypto.timingSafeEqual(sig, expectedSig)) {
+      throw new Error('Invalid signed_request signature');
+    }
+
+    return data;
+  }
+
+  /**
    * Token Discovery Wizard: User Profile, Ad Accounts, Pages, Forms
    */
   async discoverAssets(token) {

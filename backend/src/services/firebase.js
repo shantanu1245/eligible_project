@@ -17,6 +17,7 @@ let localStore = {
   tasks: [...dummyData.tasks],
   team: [...dummyData.team],
   webhook_logs: [],
+  data_deletions: {},
   settings: {},
   notifications: [],
   notification_logs: [],
@@ -41,6 +42,7 @@ function ensureLocalDb() {
         tasks: parsed.tasks || [...dummyData.tasks],
         team: parsed.team || [...dummyData.team],
         webhook_logs: parsed.webhook_logs || [],
+        data_deletions: parsed.data_deletions || {},
         settings: parsed.settings || {},
         notifications: parsed.notifications || [],
         notification_logs: parsed.notification_logs || [],
@@ -855,6 +857,87 @@ const FirebaseService = {
     return localStore.webhook_logs.slice(0, limit);
   },
 
+  // ===================== META DATA DELETION CALLBACK =====================
+  async handleMetaDataDeletion(userId, confirmationCode) {
+    ensureLocalDb();
+    const now = new Date().toISOString();
+    let deletedCount = 0;
+
+    const matchesUser = (item) => {
+      if (!item || !userId) return false;
+      return (
+        item.meta_user_id === userId ||
+        item.user_id === userId ||
+        item.fb_user_id === userId ||
+        item.id === `meta_${userId}`
+      );
+    };
+
+    const deletedLeadIds = [];
+    localStore.leads = localStore.leads.filter((lead) => {
+      if (matchesUser(lead)) {
+        deletedLeadIds.push(lead.id);
+        deletedCount++;
+        return false;
+      }
+      return true;
+    });
+
+    const deletedBinIds = [];
+    localStore.leads_bin = localStore.leads_bin.filter((lead) => {
+      if (matchesUser(lead)) {
+        deletedBinIds.push(lead.id);
+        deletedCount++;
+        return false;
+      }
+      return true;
+    });
+
+    const receipt = {
+      confirmation_code: confirmationCode,
+      user_id: String(userId || ''),
+      status: 'completed',
+      deletedRecordsCount: deletedCount,
+      requestedAt: now,
+      completedAt: now,
+    };
+
+    localStore.data_deletions = localStore.data_deletions || {};
+    localStore.data_deletions[confirmationCode] = receipt;
+    persistLocalDb();
+
+    if (isLiveFirebase && rtdb) {
+      for (const id of deletedLeadIds) {
+        rtdb.ref(`${config.firebase.paths.leads}/${id}`).remove().catch(() => {});
+      }
+      for (const id of deletedBinIds) {
+        rtdb.ref(`${config.firebase.paths.bin}/${id}`).remove().catch(() => {});
+      }
+      rtdb.ref(`data_deletions/${confirmationCode}`).set(receipt).catch(() => {});
+    }
+
+    return receipt;
+  },
+
+  async getDataDeletionStatus(confirmationCode) {
+    ensureLocalDb();
+    if (!confirmationCode) return null;
+
+    if (isLiveFirebase && rtdb) {
+      try {
+        const timeoutPromise = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('RTDB timeout')), 800)
+        );
+        const fetchPromise = rtdb.ref(`data_deletions/${confirmationCode}`).once('value');
+        const snapshot = await Promise.race([fetchPromise, timeoutPromise]);
+        const val = snapshot.val();
+        if (val) return val;
+      } catch (_) {}
+    }
+
+    return (localStore.data_deletions && localStore.data_deletions[confirmationCode]) || null;
+  },
+
   // ===================== SETTINGS & DYNAMIC META CONFIG =====================
   async getMetaConfig() {
     ensureLocalDb();
@@ -905,6 +988,7 @@ const FirebaseService = {
   async getNotifications({ limit = 50, role, leadId, userName, userId } = {}) {
     ensureLocalDb();
     let list = [];
+    let fetchedFromRtdb = false;
 
     if (isLiveFirebase && rtdb) {
       try {
@@ -914,15 +998,20 @@ const FirebaseService = {
         const fetchPromise = rtdb.ref('notifications').limitToLast(limit * 3).once('value');
         const snapshot = await Promise.race([fetchPromise, timeoutPromise]);
         const val = snapshot.val();
+        fetchedFromRtdb = true;
         if (val) {
           list = Object.values(val).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+        } else {
+          // RTDB node is empty (e.g., cleared by admin) — keep localStore in sync
+          localStore.notifications = [];
+          persistLocalDb();
         }
       } catch (err) {
         console.warn('⚠️ RTDB getNotifications fallback to local:', err.message);
       }
     }
 
-    if (list.length === 0) {
+    if (!fetchedFromRtdb && list.length === 0) {
       list = [...localStore.notifications];
     }
 
@@ -1015,6 +1104,42 @@ const FirebaseService = {
           await rtdb.ref().update(updates);
         }
       } catch (_) {}
+    }
+    return true;
+  },
+
+  async deleteNotification(id) {
+    ensureLocalDb();
+    localStore.notifications = localStore.notifications.filter((n) => n.id !== id);
+    persistLocalDb();
+
+    if (isLiveFirebase && rtdb && id) {
+      try {
+        const timeoutPromise = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('RTDB timeout')), 2500)
+        );
+        await Promise.race([rtdb.ref(`notifications/${id}`).remove(), timeoutPromise]);
+      } catch (err) {
+        console.warn('⚠️ RTDB deleteNotification note:', err.message);
+      }
+    }
+    return true;
+  },
+
+  async clearAllNotifications() {
+    ensureLocalDb();
+    localStore.notifications = [];
+    persistLocalDb();
+
+    if (isLiveFirebase && rtdb) {
+      try {
+        const timeoutPromise = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('RTDB timeout')), 2500)
+        );
+        await Promise.race([rtdb.ref('notifications').remove(), timeoutPromise]);
+      } catch (err) {
+        console.warn('⚠️ RTDB clearAllNotifications note:', err.message);
+      }
     }
     return true;
   },

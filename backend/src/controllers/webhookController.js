@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const config = require('../config/config');
 const metaService = require('../services/metaService');
 const firebaseService = require('../services/firebase');
@@ -204,6 +205,94 @@ const WebhookController = {
       res.json({ success: true, count: logs.length, logs });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  },
+
+  /**
+   * POST /api/webhooks/meta/data-deletion
+   * Meta App Dashboard Data Deletion Request Callback
+   */
+  async handleDataDeletion(req, res) {
+    try {
+      const signedRequest = req.body?.signed_request || req.query?.signed_request;
+      const data = metaService.parseSignedRequest(signedRequest);
+      const userId = data.user_id || '';
+
+      if (!userId) {
+        return res.status(400).json({ error: 'Missing user_id in signed_request' });
+      }
+
+      const confirmationCode = `del_${crypto.randomBytes(8).toString('hex')}`;
+      await firebaseService.handleMetaDataDeletion(userId, confirmationCode);
+
+      const statusUrl = `${req.protocol}://${req.get('host')}/api/webhooks/meta/deletion-status?code=${confirmationCode}`;
+      console.log(`🗑️ [Meta Data Deletion] Processed deletion for user_id=${userId} | code=${confirmationCode}`);
+
+      return res.status(200).json({
+        url: statusUrl,
+        confirmation_code: confirmationCode,
+      });
+    } catch (err) {
+      console.error('❌ [Meta Data Deletion Error]:', err.message);
+      return res.status(400).json({ error: err.message });
+    }
+  },
+
+  /**
+   * GET /api/webhooks/meta/deletion-status?code=...
+   * Human-readable / JSON status endpoint for Meta Data Deletion requests
+   */
+  async getDeletionStatus(req, res) {
+    try {
+      const code = (req.query.code || req.query.id || '').toString().trim();
+      if (!code) {
+        return res.status(400).json({ success: false, error: 'Missing confirmation code' });
+      }
+
+      const receipt = await firebaseService.getDataDeletionStatus(code);
+      if (!receipt) {
+        return res.status(404).json({
+          success: false,
+          confirmation_code: code,
+          status: 'not_found',
+          message: 'No data deletion request found for this confirmation code.',
+        });
+      }
+
+      if (req.accepts('html') && !req.query.format) {
+        return res.status(200).send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Eligible CRM — Data Deletion Status</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; color: #0f172a; display: flex; justify-content: center; padding: 48px 16px; margin: 0; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 24px 28px; max-width: 480px; width: 100%; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+    .badge { display: inline-block; background: #dcfce7; color: #166534; font-weight: 600; font-size: 12px; padding: 4px 10px; border-radius: 999px; text-transform: uppercase; }
+    h1 { font-size: 20px; margin: 12px 0 8px; }
+    p { color: #475569; font-size: 14px; line-height: 1.5; }
+    .meta { margin-top: 16px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 13px; color: #334155; }
+    code { background: #f1f5f9; padding: 2px 6px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">${receipt.status}</span>
+    <h1>Data Deletion Request</h1>
+    <p>Your Meta app data deletion request for <strong>Eligible CRM</strong> has been processed.</p>
+    <div class="meta">
+      <div><strong>Confirmation Code:</strong> <code>${receipt.confirmation_code}</code></div>
+      <div><strong>Completed At:</strong> ${receipt.completedAt}</div>
+    </div>
+  </div>
+</body>
+</html>`);
+      }
+
+      return res.json({ success: true, ...receipt });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
     }
   },
 };
